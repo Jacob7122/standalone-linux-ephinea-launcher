@@ -1,0 +1,2331 @@
+#!/usr/bin/python3
+"""Standalone native Linux launcher for Phantasy Star Online Blue Burst on Ephinea.
+
+Installs, updates and starts the game through a fixed GE-Proton version, without
+opening the Windows launcher. Unofficial; not affiliated with Ephinea or Sega.
+  ephinea-launcher                   open the window
+  ephinea-launcher --play            start the game straight away
+  ephinea-launcher --install FOLDER  install (or repair) the game without the window
+  ephinea-launcher --update          update the game without the window
+  ephinea-launcher --check           show what the launcher found on this system
+  ephinea-launcher --menu            add the launcher to the applications menu
+  ephinea-launcher --official        open the official Windows launcher
+Overrides: EPHINEA_PREFIX, EPHINEA_PROTON (a GE-Proton folder), WINEDLLOVERRIDES.
+"""
+import base64, fcntl, hashlib, json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile
+import threading, time, http.client, urllib.error, urllib.request
+from pathlib import Path
+
+VERSION = "1.0"
+_xdg = lambda name, default: Path(os.environ.get(name) or Path.home() / default)
+DATA = _xdg("XDG_DATA_HOME", ".local/share") / "ephinea-launcher"
+CONFIG = _xdg("XDG_CONFIG_HOME", ".config") / "ephinea-launcher/config.json"
+CACHE = _xdg("XDG_CACHE_HOME", ".cache") / "ephinea-launcher"
+LOG = CACHE / "game.log"
+UPDATE = CACHE / "update"
+
+# Fixed on purpose: newer GE-Proton versions have crashed the game. Change all three together.
+PROTON = "GE-Proton11-19"
+PROTON_FILE = (f"https://github.com/GloriousEggroll/proton-ge-custom/releases/download/{PROTON}/{PROTON}-x86_64.tar.gz",
+               599002993, "84f8a906b3bf0597489050ddc709f205ba13668debeb412e26c921675b877f9f")
+UMU_FILE = ("https://github.com/Open-Wine-Components/umu-launcher/releases/download/1.4.4/umu-launcher-1.4.4-zipapp.tar",
+            430080, "eb590691841f7fad3fc3ad8fd5db4ccb87849fe7948e62b28ece7a4ee48cc851")
+# Ephinea publishes no checksum and replaces this file now and then.
+GAME_FILE = ("https://files.pioneer2.net/Ephinea_PSOBB_Installer.exe", None, None)
+GAME_BYTES = 1_500_000_000          # installed size, for the progress bar
+
+PSO = r"Software\\SonicTeam\\PSOBB"          # as spelled in user.reg
+EPH = PSO + r"\\Ephinea"
+SITE = "https://ephinea.pioneer2.net"
+
+# USE_D3D9 value -> (label, file needed in dxdg/)
+RENDERERS = {
+    8: ("Vulkan (DXVK 2.7.1)", "dxvk_2_7_1.dll"),
+    5: ("Vulkan (DXVK 2.3.1)", "dxvk_2_3_1.dll"),
+    1: ("Direct3D 9", None),
+    0: ("Direct3D 8", None),
+    6: ("Direct3D 11 (dgVoodoo 2.87)", "dgVoodoo_2_87_1.dll"),
+    7: ("Direct3D 12 (dgVoodoo 2.87)", "dgVoodoo_2_87_1.dll"),
+    2: ("Direct3D 11 (dgVoodoo 2.79)", "dgVoodoo_2_79_3.dll"),
+    3: ("Direct3D 12 (dgVoodoo 2.79)", "dgVoodoo_2_79_3.dll"),
+}
+AA = {0: "Off", 8: "SMAA Low", 9: "SMAA Medium", 10: "SMAA High", 11: "SMAA Ultra",
+      5: "SSAA 2x", 7: "SSAA 4x", 12: "SSAA 2x + SMAA", 13: "SSAA 4x + SMAA"}
+AF = {0: "Off", 2: "2x", 4: "4x", 8: "8x", 16: "16x"}
+# (WINDOW_MODE, CLASSIC_FULLSCREEN)
+MODES = {(0, 0): "Borderless fullscreen", (1, 0): "Windowed", (0, 1): "Exclusive fullscreen"}
+SIZES = [(1280, 720), (1280, 960), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)]
+
+
+class LauncherError(Exception):
+    pass
+
+
+# --- where the game is
+
+def set_prefix(path):
+    global PREFIX, GAME, REG
+    PREFIX = Path(path).expanduser().resolve()
+    GAME = PREFIX / "drive_c/EphineaPSO"
+    REG = PREFIX / "user.reg"
+
+
+def read_json(path):
+    try:
+        value = json.loads(path.read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text(json.dumps(value, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+MARK = ".ephinea-launcher"          # in folders made by this launcher: "unfinished" or "done"
+
+
+def unfinished(prefix):
+    try:
+        return (prefix / MARK).read_text().strip() != "done"
+    except OSError:
+        return False
+
+
+def has_game(prefix):
+    # the main files appear early in the installation, so their presence is not enough
+    return not unfinished(prefix) and all((prefix / "drive_c/EphineaPSO" / f).is_file() for f in ("PsoBB.exe", "ephinea.dll"))
+
+
+def installed():
+    return has_game(PREFIX) and REG.is_file()
+
+
+def default_folder():
+    return str(Path.home() / "Games/ephinea")
+
+
+def first_prefix():
+    saved = os.environ.get("EPHINEA_PREFIX") or read_json(CONFIG).get("prefix")
+    if saved:
+        return saved
+    lutris = Path.home() / "Games/phantasy-star-online-blue-burst"
+    return lutris if has_game(lutris) else default_folder()
+
+
+set_prefix(first_prefix())
+
+
+# --- registry: only the named DWORDs change; everything else is kept byte for byte
+
+def _section(data, key):
+    m = re.search(rb"^\[" + re.escape(key.encode()) + rb"\][^\n]*\n", data, re.M)
+    if not m:
+        raise LauncherError("Game settings not found. Open the official launcher once first.")
+    end = data.find(b"\n[", m.end())
+    return m.end(), len(data) if end < 0 else end + 1
+
+
+def read_dword(data, key, name, default=0):
+    a, b = _section(data, key)
+    m = re.search(rb'^"' + name.encode() + rb'"=dword:([0-9a-fA-F]{8})', data[a:b], re.M)
+    return int(m[1], 16) if m else default
+
+
+def set_dword(data, key, name, value):
+    a, b = _section(data, key)
+    body, line = data[a:b], b'"%s"=dword:%08x' % (name.encode(), value)
+    new, n = re.subn(rb'^"' + name.encode() + rb'"=[^\n]*', line, body, count=1, flags=re.M)
+    if not n:
+        # after the "#time=" line when there is one
+        head = re.match(rb"(#[^\n]*\n)*", body).end()
+        new = body[:head] + line + b"\n" + body[head:]
+    return data[:a] + new + data[b:]
+
+
+def prefix_processes():
+    """Wine processes that use this prefix."""
+    found = []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            if p.stat().st_uid != os.getuid():
+                continue
+            # /proc/N/comm is cut to 15 characters
+            comm = (p / "comm").read_text().strip().lower()
+            if not (comm.startswith("wineserver") or comm.endswith(".exe")):
+                continue
+            env = (p / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(v.startswith(b"WINEPREFIX=") and Path(os.fsdecode(v[11:])).resolve() == PREFIX for v in env):
+            found.append(int(p.name))
+    return found
+
+
+def prefix_busy():
+    """wineserver keeps settings in memory and would overwrite user.reg."""
+    return bool(prefix_processes())
+
+
+def require_idle():
+    if prefix_busy():
+        raise LauncherError("The game or its Windows launcher is still running. Close it, then try again.")
+
+
+def save_settings(values):
+    """values: {(key, name): int}. Writes only what differs."""
+    require_idle()          # before reading: wineserver writes the file as it exits
+    old = REG.read_bytes()
+    new = old
+    for (key, name), v in values.items():
+        if read_dword(new, key, name, None) != v:
+            new = set_dword(new, key, name, v)
+    if new == old:
+        return
+    shutil.copy2(REG, REG.with_name("user.reg.ephinea-backup"))
+    fd, tmp = tempfile.mkstemp(dir=PREFIX, prefix=".user.reg.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(REG, tmp)
+        require_idle()
+        if REG.read_bytes() != old:
+            raise LauncherError("Wine changed its settings while saving. Try again.")
+        os.replace(tmp, REG)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+# --- launching
+
+def is_ge(path):
+    try:
+        return "GE-Proton" in (path / "version").read_text() and (path / "proton").is_file()
+    except OSError:
+        return False
+
+
+def find_proton():
+    """The folder of the fixed GE-Proton version. Nothing else is ever used."""
+    if os.environ.get("EPHINEA_PROTON"):
+        path = Path(os.environ["EPHINEA_PROTON"]).expanduser().resolve()
+        if not is_ge(path):
+            raise LauncherError(f"EPHINEA_PROTON is not a GE-Proton folder: {path}")
+        return path
+    home = Path.home()
+    for tools in (DATA / "proton", home / ".local/share/Steam/compatibilitytools.d",
+                  home / ".steam/root/compatibilitytools.d",
+                  home / ".var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d",
+                  Path("/usr/share/steam/compatibilitytools.d")):
+        for name in (PROTON, PROTON + "-x86_64"):
+            if is_ge(tools / name):
+                return (tools / name).resolve()
+    raise LauncherError(f"{PROTON} is missing. Choose System Check, then Repair, to download it.")
+
+
+def proton_name():
+    try:
+        return find_proton().name.removesuffix("-x86_64")
+    except LauncherError:
+        return None
+
+
+def find_umu():
+    own = DATA / "umu/umu-run"
+    found = shutil.which("umu-run") or (own.is_file() and str(own))
+    if not found:
+        raise LauncherError("umu-run is missing. Choose System Check, then Repair, to download it.")
+    return found
+
+
+def take_lock():
+    """Held by umu-run until it exits: covers the time before Wine processes appear."""
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(LOG.with_suffix(".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise LauncherError("The game or an update is already running.") from None
+    return lock
+
+
+def check_downgrade(proton):
+    """Proton deletes its files, settings included, from a prefix that a newer series has used."""
+    def series(text):
+        return tuple(int(n) for n in re.findall(r"\d+", text)[:1 if "Proton" in text else 2])
+    try:
+        used = series((PREFIX / "version").read_text())
+    except OSError:
+        return                                  # a new prefix
+    ours = re.search(r'^CURRENT_PREFIX_VERSION="([^"]+)"', (proton / "proton").read_text(), re.M)
+    ours = series(ours[1]) if ours else (0,)
+    n = min(len(used), len(ours))
+    if used[:n] > ours[:n]:
+        raise LauncherError(f"A newer Proton has used this game folder. Starting it with {proton.name} would "
+                            "reset it and could delete your saved login, so nothing was started.")
+
+
+def run_umu(args, output, lock=None):
+    """Start a Windows program in the game's prefix."""
+    lock = lock or take_lock()
+    umu, proton = find_umu(), find_proton()
+    check_downgrade(proton)
+    require_idle()
+    env = os.environ | {"WINEPREFIX": str(PREFIX), "PROTONPATH": str(proton), "GAMEID": "umu-default"}
+    env.setdefault("WINEDLLOVERRIDES", "dinput8=n,b")   # addon plugin
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with open(output, "wb") as log:
+        return subprocess.Popen([umu, *map(str, args)], cwd=GAME if GAME.is_dir() else PREFIX, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                start_new_session=True, pass_fds=[lock.fileno()])
+
+
+def launch(exe):
+    for f in (exe, "ephinea.dll"):
+        if not (GAME / f).exists():
+            raise LauncherError(f"{f} is missing. Choose Update Game to restore it.")
+    proc = run_umu([GAME / exe], LOG)
+    if exe == "PsoBB.exe":
+        threading.Thread(target=confirm_proton, args=(proc, find_proton()), daemon=True).start()
+    return proc
+
+
+LAST = DATA / "last-start.json"
+
+
+def running_from(proton):
+    """Is PsoBB.exe of this prefix run by that GE-Proton? None while it has not started."""
+    for p in Path("/proc").iterdir():
+        try:
+            if not p.name.isdigit() or (p / "comm").read_text().strip().lower() != "psobb.exe":
+                continue
+            env = (p / "environ").read_bytes().split(b"\0")
+            if not any(v.startswith(b"WINEPREFIX=") and Path(os.fsdecode(v[11:])).resolve() == PREFIX for v in env):
+                continue
+            # the Wine program that runs the game, as the kernel sees it
+            exe = os.readlink(p / "exe").removeprefix("/run/host")     # /usr, seen from the container
+            return Path(exe).is_relative_to(proton)
+        except OSError:
+            continue
+    return None
+
+
+def confirm_proton(proc, proton):
+    LAST.unlink(missing_ok=True)
+    while proc.poll() is None:
+        result = running_from(proton)
+        if result is not None:
+            write_json(LAST, {"ok": result, "proton": proton.name.removesuffix("-x86_64"),
+                              "time": time.strftime("%Y-%m-%d %H:%M")})
+            return
+        time.sleep(1)
+
+
+# --- updating: Ephinea's own updater, patchclient.dll, run by helper/patch.c
+
+# helper/patch.c, compiled and inserted here by helper/build.sh
+PATCH_EXE = """
+TVp4AAEAAAAEAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAeAAAAA4fug4AtAnNIbgBTM0hVGhpcyBwcm9ncmFtIGNhbm5vdCBiZSBydW4gaW4gRE9TIG1v
+ZGUuJAAAUEUAAEwBBABxLTRrAAAAAAAAAADgAAIBCwEOAAAGAAAABgAAAAAAAAAQAAAAEAAAAAAA
+AAAAQAAAEAAAAAIAAAYAAAAAAAAABgAAAAAAAAAAYAAAAAQAAAAAAAADAECBAAAQAAAQAAAAABAA
+ABAAAAAAAAAQAAAAAAAAAAAAAAC8IQAAKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQAACQ
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAECIAACwA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAudGV4dAAAAKUFAAAAEAAAAAYAAAAEAAAAAAAAAAAA
+AAAAAAAgAABgLnJkYXRhAADrAgAAACAAAAAEAAAACgAAAAAAAAAAAAAAAAAAQAAAQC5kYXRhAAAA
+BBgAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAMAucmVsb2MAAJAAAAAAUAAAAAIAAAAOAAAA
+AAAAAAAAAAAAAABAAABCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFVT
+V1aD7Dwx9v8VGCJAAJAPtwwwZoXJdBJmiY4AMEAAg8YCgf7+DwAAdeW+ADBAAA+3BoP4IHUFg8YC
+6/OD+CJ1LmZmZmZmLg8fhAAAAAAAD7dGAoPGAoXAdAWD+CJ18GaDPgB0HGbHBgAA6xIPHwAPtwap
+3/8AAHTmg8YC6/GDxgIPtwaD+CB09YP4InUjg8YCifVmZmYuDx+EAAAAAAAPt0UAhcB0KIP4InQj
+g8UC6+6J9WZmZi4PH4QAAAAAAA+3RQCp3/8AAHQFg8UC6/Bmg30AAHQJZsdFAAAAg8UCD7dFAIP4
+IHT0g/gidSODxQKJ6GZmZmYuDx+EAAAAAAAPtwiFyXQpg/kidCSDwALr74noZmZmZi4PH4QAAAAA
+AA+3CPfB3/8AAHQFg8AC6/BmgzgAdAhmxwAAAIPAAg+3CIP5IHT1g/kidRaDwAKJwQ+3EYXSdCmD
++iJ0JIPBAuvvicFmZmZmLg8fhAAAAAAAD7cR98Lf/wAAdAWDwQLr8GaDOQB0BWbHAQAAg+wcDygF
+ACBAAA8RRCQEiQQkx0QkGAAAAADHRCQUgAAAAP8VECJAAKMAQEAAg/j/dQhqA/8VFCJAAFb/FSQi
+QACJw4s1HCJAAGgqIEAAUP/WiUQkBGgQIEAAU//WiQQkaEUgQABT/9aJx2h5IEAAU//WiUQkFGjj
+IEAAU//WiUQkGGirIEAAU//WiUQkJGjHIEAAU//WiUQkIGiQIEAAU//WiUQkHGhbIEAAU//WicaF
+24n7i3wkBHQ8ZoN9AAB0NYX/dDGDPCQAdCuF23Qng3wkFAB0IIN8JBgAdBmDfCQkAHQSg3wkIAB0
+C4N8JBwAdASF9nUijUQkCGoAUGovaIohQAD/NQBAQAD/FTQiQABqAv8VFCJAAFX/FSgiQABV/9dq
+AP9UJAT/VCQUiQQk/xUgIkAAiUQkKMdEJAT/////vc3MzMwx/8dEJCz/////iXQkNIlcJDBmZmZm
+Lg8fhAAAAAAAiwQkg/gBD4WvAQAA/9P/VCQUiQQkacfNzMzMBZiZmRnByAI9zMzMDA+HIQEAAGoA
+jUQkDFBqA2gCIUAA/zUAQEAA/xU0IkAA/1QkIInGxkQkEwCFwLgAAAAAD07wjVwkE2ZmZmZmZi4P
+H4QAAAAAAInw9+XB6gONBBKNBICJ8SnBgMkwiEv/S4P+CYnWd+G4/////2ZmZi4PH4QAAAAAAIB8
+AwEAjUABdfZqAI1MJDxRUFP/NQBAQACLNTQiQAD/1moAjUQkDFBqAWgEIUAA/zUAQEAA/9b/VCQk
+hcCLdCQ0i1wkMHROagBqAGgACAAAaARAQABq/1BqAGjp/QAA/xUwIkAAhcB0LLj/////ZpCAuAVA
+QAAAjUABdfRqAI1MJAxRUGgEQEAA/zUAQEAA/xU0IkAAagCNRCQMUGoBaLghQAD/NQBAQAD/FTQi
+QABHagr/FSwiQAD/1jNUJCwzRCQECdB1PP8VICJAACtEJCg9YeoAAA+Chf7//2oAjUQkDFBqPGhN
+IUAA/zUAQEAA/xU0IkAAagH/FRQiQADpXv7////WiUQkBIlUJCz/FSAiQACJRCQo6UX+//+D+P8P
+hZMAAABqAI1EJAxQagVo/CBAAP81AEBAAP8VNCJAAP9UJBiFwHRPagBqAGgACAAAaARAQABq/1Bq
+AGjp/QAA/xUwIkAAhcB0Lbj/////Dx8AgLgFQEAAAI1AAXX0agCNTCQMUVBoBEBAAP81AEBAAP8V
+NCJAAGoAjUQkDFBqAWi4IUAA/zUAQEAA/xU0IkAAagH/FRQiQAD/1onGidf/VCQcMfox8AnQdCJq
+AI1EJAxQakFoCyFAAP81AEBAAP8VNCJAAGoB/xUUIkAAagCNRCQMUGoEaAYhQAD/NQBAQAD/FTQi
+QABqAP8VFCJAAIPEPF5fW13DzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM
+zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzAAAAEAD
+AAAAAAAAAAIAAABfUGF0Y2hETExfQ29ubmVjdFNlcnZlckA0AF9QYXRjaERMTF9TZXRDdXJyZW50
+UGF0aEA0AF9QYXRjaERMTF9QYXRjaExvb3BAMABfUGF0Y2hETExfVG90YWxQYXRjaFdyaXR0ZW5A
+MABfUGF0Y2hETExfSXNQYXRjaGluZ0AwAF9QYXRjaERMTF9Ub3RhbFBhdGNoU2l6ZUAwAF9QYXRj
+aERMTF9DdXJyZW50RmlsZW5hbWVAMABfUGF0Y2hETExfVG90YWxQZXJjZW50YWdlQDAAX1BhdGNo
+RExMX0Vycm9yTWVzc2FnZUAwAEBFUlIgAEBQIABAT0sKAEBFUlIgVGhlIGNvbm5lY3Rpb24gd2Fz
+IGxvc3QuIFJ1biB0aGUgdXBkYXRlIGFnYWluIHRvIGZpbmlzaCBpdC4KAEBFUlIgVGhlIHVwZGF0
+ZSBzZXJ2ZXIgc3RvcHBlZCByZXNwb25kaW5nLiBUcnkgYWdhaW4gbGF0ZXIuCgBARVJSIFRoZSBv
+ZmZpY2lhbCB1cGRhdGVyIGNvdWxkIG5vdCBiZSBsb2FkZWQuCgAAAOQhAAAAAAAAAAAAAN4iAAAQ
+IgAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8IgAASiIAAFgiAABqIgAAfCIAAIwiAACcIgAAtCIAALwi
+AADSIgAAAAAAADwiAABKIgAAWCIAAGoiAAB8IgAAjCIAAJwiAAC0IgAAvCIAANIiAAAAAAAAAABD
+cmVhdGVGaWxlVwAAAEV4aXRQcm9jZXNzAAAAR2V0Q29tbWFuZExpbmVXAAAAR2V0UHJvY0FkZHJl
+c3MAAAAAR2V0VGlja0NvdW50AAAAAExvYWRMaWJyYXJ5VwAAAABTZXRDdXJyZW50RGlyZWN0b3J5
+VwAAAABTbGVlcAAAAFdpZGVDaGFyVG9NdWx0aUJ5dGUAAABXcml0ZUZpbGUAS0VSTkVMMzIuZGxs
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAkAAA
+AAswHDAsMJExrzG0McExyDHQMdUx4THsMfYxAjIOMhoyJjIyMosykTKXMp8ypjK8MigzLjM0M6Uz
+qzO7M8Ez4TPxMwI0FTQbNCE0LzQ1NDs0RDRYNHU0ezSBNIk0njS+NMQ0yjTgNPA0AjUVNRs1ITUv
+NTU1OzVDNWM1aTVvNXc1hTWLNZE1mTUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+"""
+
+def start_update():
+    require_idle()
+    lock = take_lock()
+    UPDATE.mkdir(parents=True, exist_ok=True)
+    status = UPDATE / "status.txt"
+    # Run a copy, so that the updater can replace patchclient.dll itself. After a failed
+    # update the game's own copy may be damaged, so use the last one that worked.
+    source, good = GAME / "patchclient.dll", UPDATE / "patchclient.good.dll"
+    failed = status.exists() and not status.read_bytes().endswith(b"@OK\n")
+    if good.exists() and (failed or not source.exists()):
+        source = good
+    if not source.exists():
+        raise LauncherError(f"patchclient.dll is missing from {GAME}.")
+    shutil.copy2(source, UPDATE / "patchclient.dll")
+    status.write_bytes(b"")
+    helper = UPDATE / "patch.exe"
+    helper.write_bytes(base64.b64decode(PATCH_EXE))
+    windows = lambda p: "Z:" + str(p).replace("/", "\\")
+    return run_umu([helper, windows(UPDATE / "patchclient.dll"), windows(GAME), windows(status)],
+                   UPDATE / "log.txt", lock)
+
+
+def read_update(proc):
+    """(state, percent, text), where state is "working", "ok" or "error"."""
+    ended = proc.poll() is not None         # before reading, so the last line is not missed
+    text = (UPDATE / "status.txt").read_text("utf-8", "replace")
+    lines = text[:text.rfind("\n") + 1].splitlines()
+    last = lines[-1] if lines else ""
+    if ended:
+        if last == "@OK":
+            shutil.copy2(UPDATE / "patchclient.dll", UPDATE / "patchclient.good.dll")
+            return "ok", 100, "The game is up to date."
+        if last.startswith("@ERR "):
+            return "error", 0, last[5:].strip() or "The update failed."
+        return "error", 0, f"The updater stopped early. Log: {UPDATE / 'log.txt'}"
+    if last.startswith("@P "):
+        percent, _, name = last[3:].partition(" ")
+        return "working", min(int(percent), 100), name.replace("\\", "/") or "Checking files"
+    return "working", 100 if last == "@OK" else 0, "Finishing" if last else "Connecting"
+
+
+# --- installing
+
+def gb(n):
+    return f"{n / 1e9:.1f} GB"
+
+
+def nearest(path):
+    while not path.exists():
+        path = path.parent
+    return path
+
+
+def space_needed():
+    need = GAME_BYTES + 700_000_000             # game and Wine's own files
+    if proton_name() is None:
+        need += 2_300_000_000                   # archive and unpacked
+    if not (_xdg("XDG_DATA_HOME", ".local/share") / "umu/steamrt4").is_dir():
+        need += 1_700_000_000                   # Steam runtime, fetched by umu
+    return need + 900_000_000                   # the installer itself
+
+
+def locate(folder):
+    """(prefix, True) for a folder with the game, (where to install, False) otherwise."""
+    p = Path(folder).expanduser().resolve()
+    for q in (p, p / "Ephinea PSOBB", *p.parents[:2]):      # also from inside the prefix
+        if has_game(q) and (q / "user.reg").is_file():
+            return q, True
+    if not p.exists() or (p / MARK).exists() or p.is_dir() and not any(p.iterdir()):
+        return p, False
+    return p / "Ephinea PSOBB", False
+
+
+def check_folder(folder):
+    """("new" | "found" | "bad", explanation)"""
+    try:
+        if not str(folder).strip() or not Path(folder).expanduser().is_absolute():
+            return "bad", "Choose a folder."
+        prefix, found = locate(folder)
+        if found:
+            return "found", f"The game is already in {prefix}"
+        base = nearest(prefix)
+        if not base.is_dir() or not os.access(base, os.W_OK | os.X_OK):
+            return "bad", f"You can't write to {base}. Choose a folder in your home folder or on your own drive."
+        if prefix.exists() and any(prefix.iterdir()) and not (prefix / MARK).exists():
+            return "bad", f"{prefix} already has other files in it. Choose an empty folder."
+        with tempfile.TemporaryDirectory(dir=base, prefix=".ephinea-test-") as d:
+            try:                                # Wine needs links; NTFS and exFAT drives may lack them
+                os.symlink("a", Path(d) / "c:")
+            except OSError:
+                return "bad", "This drive can't hold a Wine installation. Choose a Linux-formatted drive."
+        need, free = space_needed(), shutil.disk_usage(base).free
+        if free < need:
+            return "bad", f"Not enough space: {gb(need)} needed, {gb(free)} free."
+        if (prefix / MARK).exists() or has_game(prefix):
+            return "new", f"The installation in {prefix} is not finished. It will be completed."
+        return "new", f"Installs to {prefix}. Needs up to {gb(need)}; {gb(free)} free."
+    except (OSError, RuntimeError) as e:
+        return "bad", f"This folder can't be used: {e}"
+
+
+def remember(prefix):
+    config = read_json(CONFIG)
+    config["prefix"] = str(prefix)
+    write_json(CONFIG, config)
+    set_prefix(prefix)
+
+
+def use_folder(folder):
+    prefix, found = locate(folder)
+    if not found:
+        raise LauncherError(f"There is no Ephinea game in {folder}.")
+    remember(prefix)
+
+
+def screen_size():
+    """The largest usual size that fits the smallest connected screen."""
+    sizes = []
+    for status in Path("/sys/class/drm").glob("card*-*/status"):
+        try:
+            if status.read_text().strip() == "connected":
+                w, h = status.with_name("modes").read_text().split("\n")[0].split("x")
+                sizes.append((int(w), int(re.match(r"\d+", h)[0])))
+        except (OSError, ValueError, TypeError):
+            pass
+    w, h = min(sizes, default=(1280, 720))
+    return max((s for s in SIZES if s[0] <= w and s[1] <= h), default=(1280, 720))
+
+
+def add_default_settings():
+    """What online.exe writes the first time it runs; the game expects these to exist."""
+    require_idle()
+    data = REG.read_bytes()
+    text = ""
+    if b"\n[" + PSO.encode() + b"]" not in data:
+        text += f"""
+[{PSO}] {int(time.time())}
+"ACCOUNT"=""
+"ACCOUNT_CHECK"=dword:00000001
+"ACCOUNT_CTRL"=hex:3d,aa,d0,6e,ae,64,cd,48
+"BILLING_SITE"="{SITE}"
+"CLIENT_CODE"=dword:0000000e
+"CTRLBUF"=hex:02,00,00,00,01,00,00,00,00,00,00,00
+"EXT0"=dword:00000002
+"FOCUS_SOUND"=dword:00000001
+"FONT_JPN"="Tahoma"
+"GRAPHICCTRL"=hex:00,00,00,00,01,00,00,00,02,00,00,00,01,00,00,00,02,00,00,00,\\
+  02,00,00,00,00,00,00,00,00,00,00,00,00,00,ff,ff
+"INSTALL"=dword:00000001
+"OFFICIAL_SITE"="{SITE}"
+"OldCheck"=dword:00000001
+"PASSWORD"=""
+"SOUNDCTRL"=hex:01,00,00,00,01,00,00,00,01,00,00,00
+"WINDOW_MODE"=dword:00000000
+"WORD_WRAP"=dword:00000001
+"""
+    if b"\n[" + EPH.encode() + b"]" not in data:
+        w, h = screen_size()
+        values = dict(USE_D3D9=5, NEW_RES_WIDTH=w, NEW_RES_HEIGHT=h, CLASSIC_FULLSCREEN=0, MSAA_QUALITY=0,
+                      AF_QUALITY=8, BGM_LEVEL=6, SFX_LEVEL=6, LANG=0, IME=0, HUD_SCALE=100, DAMAGE_SCALE=100,
+                      PRIMITIVE_SCALE=100, RARE_DROP_SFX=1, CHARACTER_BANK=1, LARGE_BANK_WINDOW=1,
+                      QUICK_MENU_MATERIALS=1, QUICK_MENU_UNTEKKED_WEAPONS=1, OPM_INVULNERABILITY=1,
+                      BLINKING_SDJZ=1, MAG_ALERT_TIME=30, MENU_SCROLL_REPEAT_DELAY=6,
+                      MENU_SCROLL_REPEAT_INTERVAL=5, CAMERA_SENSITIVITY=5, CAMERA_DEADZONE=10,
+                      XINPUT_DEADZONE_RADIUS=10, XINPUT_AXIS_SNAPPING=10, XINPUT_TRIGGER_PRESS=10,
+                      INDTEX_SCALE_TELEPIPE=100, INDTEX_SCALE_ENV=100, INDTEX_SCALE_PARTICLE=100)
+        text += f"\n[{EPH}] {int(time.time())}\n"
+        text += "".join(f'"{k}"=dword:{v:08x}\n' for k, v in sorted(values.items()))
+    if text:
+        tmp = REG.with_name("user.reg.new")
+        tmp.write_bytes(data.rstrip(b"\n") + b"\n" + text.encode())
+        shutil.copymode(REG, tmp)
+        shutil.copy2(REG, REG.with_name("user.reg.ephinea-backup"))
+        require_idle()
+        if REG.read_bytes() != data:
+            raise LauncherError("Wine changed its settings while saving. Try again.")
+        os.replace(tmp, REG)
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Install:
+    """Everything that is missing, in the background. Finished parts are skipped, so it also repairs."""
+    def __init__(self, folder):
+        self.prefix, self.now = locate(folder)[0], ("working", 0, "Getting ready", "")
+        self.stop, self.thread, self.proc, self.kept = threading.Event(), None, None, False
+
+    def lock_file(self):
+        CACHE.mkdir(parents=True, exist_ok=True)
+        return CACHE / "install.lock"
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def poll(self):
+        return self.now
+
+    def cancel(self):
+        self.stop.set()
+
+    def show(self, percent, detail):
+        if self.stop.is_set():
+            raise Cancelled
+        self.now = ("working", max(0, min(int(percent), 100)), self.step, detail)
+
+    def run(self):
+        before = PREFIX
+        try:
+            with open(self.lock_file(), "w") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise LauncherError("Another installation is already running.") from None
+                self.work()
+            self.now = ("ok", 100, "Installation complete", "The game is ready.")
+        except Cancelled:
+            self.now = ("cancelled", 0, "Stopped", "What is downloaded so far is kept.")
+        except LauncherError as e:
+            self.now = ("error", 0, "Installation failed", str(e))
+        except urllib.error.URLError as e:
+            self.now = ("error", 0, "Installation failed", f"The download failed: {e.reason}. Try again to continue it.")
+        except http.client.HTTPException:
+            self.now = ("error", 0, "Installation failed", "The connection was lost. Try again to continue it.")
+        except Exception as e:                  # whatever it is, the window must hear about it
+            self.now = ("error", 0, "Installation failed", str(e) or type(e).__name__)
+        finally:
+            if not self.kept:
+                set_prefix(before)
+
+    def work(self):
+        if platform.machine() != "x86_64":
+            raise LauncherError("The game needs a 64-bit Intel or AMD PC.")
+        kind, text = check_folder(self.prefix)
+        if kind == "bad":
+            raise LauncherError(text)
+        own_umu = not (shutil.which("umu-run") or (DATA / "umu/umu-run").is_file())
+        steps = [("Downloading " + PROTON, self.get_proton)] if proton_name() is None else []
+        if own_umu:
+            steps.append(("Downloading umu", self.get_umu))
+        if not has_game(self.prefix):
+            steps += [("Downloading the game", self.get_game), ("Installing the game", self.install_game)]
+        steps += [("Saving the setup", self.settings), ("Updating the game", self.update)]
+        find_proton() if os.environ.get("EPHINEA_PROTON") else None
+        for n, (name, fn) in enumerate(steps, 1):
+            self.step = f"Step {n} of {len(steps)}: {name}"
+            self.show(0, "")
+            fn()
+
+    def download(self, source, target):
+        """Download with resume; the finished file is checked before it gets its real name."""
+        url, size, digest = source
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part, tag = target.with_name(target.name + ".part"), target.with_name(target.name + ".tag")
+        have = part.stat().st_size if part.exists() and tag.exists() else 0
+        if size and have > size:
+            have = 0
+        if not (size and have == size):
+            headers = {"User-Agent": "ephinea-launcher"}
+            if have:
+                headers |= {"Range": f"bytes={have}-", "If-Range": tag.read_text()}
+            try:
+                reply = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30)
+            except urllib.error.HTTPError as e:
+                if e.code != 416:
+                    raise LauncherError(f"The download failed: the server answered {e.code} {e.reason}.") from None
+                part.unlink(missing_ok=True)
+                raise LauncherError("The download could not be continued. Try again to restart it.") from None
+            with reply, open(part, "ab" if reply.status == 206 else "wb") as f:
+                if reply.status != 206:
+                    have = 0
+                    tag.write_text(reply.headers.get("ETag") or reply.headers.get("Last-Modified") or "none")
+                left = int(reply.headers.get("Content-Length") or 0)
+                total = size or have + left
+                began, first, shown = time.monotonic(), have, 0.0
+                while block := reply.read(1 << 18):
+                    f.write(block)
+                    have += len(block)
+                    now = time.monotonic()
+                    if now - shown > .25:
+                        shown = now
+                        speed = (have - first) / max(now - began, .1)
+                        wait = (total - have) / speed if speed and total else 0
+                        text = f"{have // 1000000} MB of {total // 1000000} MB, {speed / 1e6:.1f} MB/s"
+                        if now - began > 3 and total:
+                            text += f", {int(wait // 60) + 1} min left" if wait >= 60 else f", {int(wait) + 1} s left"
+                        self.show(have * 100 / total if total else 0, text)
+                if total and have < total:
+                    raise LauncherError("The connection was lost. Try again to continue the download.")
+        if digest:
+            self.show(100, "Checking the download")
+            with open(part, "rb") as f:
+                good = hashlib.file_digest(f, "sha256").hexdigest() == digest
+            if not good:
+                part.unlink()
+                raise LauncherError("The download was damaged and has been removed. Try again.")
+        os.replace(part, target)
+        tag.unlink(missing_ok=True)
+
+    def unpack(self, archive, folder, want):
+        """Unpack next to the target, then move into place, so a stop never leaves half of it."""
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".unpack-") as tmp:
+            size = archive.stat().st_size
+            with open(archive, "rb") as raw, tarfile.open(fileobj=raw, mode="r|*") as tar:
+                for n, member in enumerate(tar):
+                    tar.extract(member, tmp, filter="tar")
+                    if n % 50 == 0:
+                        self.show(raw.tell() * 100 / size, "Unpacking")
+            found = next((p.parent for p in sorted(Path(tmp).rglob(want), key=lambda p: len(p.parts))), None)
+            if not found:
+                raise LauncherError(f"{archive.name} does not contain {want}.")
+            if folder.exists():
+                shutil.rmtree(folder)
+            os.replace(found, folder)
+        archive.unlink()
+
+    def get_proton(self):
+        archive = CACHE / "download" / (PROTON + ".tar.gz")
+        if not archive.exists():
+            self.download(PROTON_FILE, archive)
+        self.unpack(archive, DATA / "proton" / PROTON, "proton")
+        find_proton()
+
+    def get_umu(self):
+        archive = CACHE / "download/umu.tar"
+        if not archive.exists():
+            self.download(UMU_FILE, archive)
+        self.unpack(archive, DATA / "umu", "umu-run")
+        (DATA / "umu/umu-run").chmod(0o755)
+
+    def get_game(self):
+        target = CACHE / "download" / "Ephinea_PSOBB_Installer.exe"
+        if not target.exists():
+            self.download(GAME_FILE, target)
+        with open(target, "rb") as f:
+            if f.read(2) != b"MZ":
+                f.close()
+                target.unlink()
+                raise LauncherError("The server did not send the game installer. Try again later.")
+
+    def wine(self, args, name, watch):
+        """Run something in the new prefix to its end, with progress from watch()."""
+        log = CACHE / f"{name}.log"
+        self.proc = run_umu(args, log)
+        began = time.monotonic()
+        while self.proc.poll() is None:
+            try:
+                self.show(*watch(int(time.monotonic() - began)))
+            except Cancelled:
+                self.end_wine()
+                raise
+            time.sleep(.5)
+        return log
+
+    def end_wine(self):
+        """Stop only what this installation started: its own process group and prefix."""
+        for sig in (15, 9):
+            try:
+                os.killpg(self.proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            for pid in prefix_processes():
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+            for _ in range(20):
+                if self.proc.poll() is not None and not prefix_busy():
+                    return
+                time.sleep(.25)
+
+    def install_game(self):
+        set_prefix(self.prefix)
+        PREFIX.mkdir(parents=True, exist_ok=True)
+        (PREFIX / MARK).write_text("unfinished\n")
+
+        def prepare(seconds):
+            return min(seconds, 95), "Preparing GE-Proton. The first time takes a few minutes."
+        # Windows 7 mode, as in the other Ephinea setups for Linux; also creates the prefix
+        self.wine(["winetricks", "-q", "win7"], "prepare", prepare)
+        installer = CACHE / "download/Ephinea_PSOBB_Installer.exe"
+
+        def copied(seconds):
+            size = 0
+            for root, _dirs, files in os.walk(GAME):
+                for f in files:
+                    try:
+                        size += os.stat(os.path.join(root, f)).st_size
+                    except OSError:
+                        pass
+            self.copied = size
+            return min(size * 100 / GAME_BYTES, 99), f"{size // 1000000} MB copied"
+        log = self.wine([installer, "/S", r"/D=C:\EphineaPSO"], "install", copied)
+        copied(0)
+        # The installed game is about 1.6 times as big as its installer.
+        whole = self.copied > installer.stat().st_size * 1.35
+        installer.unlink()                      # after a failure, a fresh one is fetched
+        if self.proc.returncode or not whole or not (GAME / "uninstall.exe").exists():
+            raise LauncherError(f"The game installer did not finish. Try again. Log: {log}")
+        self.wait_idle()
+        add_default_settings()
+        w, h = screen_size()            # Ephinea's installer sets a 1024 x 768 window
+        save_settings({(PSO, "WINDOW_MODE"): 0, (EPH, "CLASSIC_FULLSCREEN"): 0, (EPH, "USE_D3D9"): 5,
+                       (EPH, "NEW_RES_WIDTH"): w, (EPH, "NEW_RES_HEIGHT"): h, (EPH, "AF_QUALITY"): 8})
+        (PREFIX / MARK).write_text("done\n")
+
+    def wait_idle(self):
+        """Wine's server may stay for a few seconds after the last program."""
+        for _ in range(60):
+            if not prefix_busy():
+                return
+            self.show(99, "Finishing")
+            time.sleep(.5)
+
+    def settings(self):
+        set_prefix(self.prefix)
+        if not REG.is_file():
+            self.wine(["winetricks", "-q", "win7"], "prepare", lambda s: (min(s, 95), "Preparing GE-Proton"))
+        self.wait_idle()
+        add_default_settings()
+        remember(self.prefix)                   # before the update, which may fail when the server is down
+        self.kept = True
+        try:
+            add_menu_entry()
+        except OSError:
+            pass                                # the game works without it
+
+    def update(self):
+        self.wait_idle()
+        self.proc = start_update()
+        while True:
+            state, percent, text = read_update(self.proc)
+            if state == "ok":
+                return
+            if state == "error":
+                raise LauncherError(text)
+            try:
+                self.show(percent, text)
+            except Cancelled:
+                self.end_wine()
+                raise
+            time.sleep(.2)
+
+
+# --- applications menu and system check
+
+APP_ID = "net.pioneer2.EphineaLauncher"
+
+
+def save_icon():
+    """The icon belongs to Ephinea, so it is taken from the installed game, not shipped."""
+    data, start = (GAME / "online.exe").read_bytes(), 0
+    while (start := data.find(b"\x89PNG\r\n\x1a\n", start)) >= 0:
+        end = data.find(b"IEND", start) + 8
+        if data[start + 16:start + 24] == (256).to_bytes(4, "big") * 2:
+            icon = _xdg("XDG_DATA_HOME", ".local/share") / f"icons/hicolor/256x256/apps/{APP_ID}.png"
+            icon.parent.mkdir(parents=True, exist_ok=True)
+            icon.write_bytes(data[start:end])
+            return
+        start = end
+
+
+def add_menu_entry():
+    program, here = Path.home() / ".local/bin/ephinea-launcher", Path(__file__).resolve()
+    if here != program.resolve():
+        program.parent.mkdir(parents=True, exist_ok=True)
+        tmp = program.with_name(".ephinea-launcher.new")
+        shutil.copyfile(here, tmp)
+        tmp.chmod(0o755)
+        os.replace(tmp, program)
+    try:
+        save_icon()
+    except OSError:
+        pass
+    entry = _xdg("XDG_DATA_HOME", ".local/share") / f"applications/{APP_ID}.desktop"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    run = '"' + re.sub(r'(["`$\\])', r"\\\1", str(program)) + '"'
+    run = run.replace("\\", "\\\\").replace("%", "%%")
+    entry.write_text(f"""[Desktop Entry]
+Type=Application
+Name=Ephinea PSOBB
+Comment=Phantasy Star Online Blue Burst
+Exec={run}
+Icon={APP_ID}
+Categories=Game;
+StartupWMClass={APP_ID}
+Actions=play;official;
+
+[Desktop Action play]
+Name=Start game now
+Exec={run} --play
+
+[Desktop Action official]
+Name=Official launcher
+Exec={run} --official
+""")
+    return program
+
+
+def check_system():
+    """[(name, ok, detail)], ok is None for plain information."""
+    out = [("Game", installed(), str(PREFIX) if installed() else "Not installed")]
+    try:
+        proton = find_proton()
+        out.append(("GE-Proton", True, f"{(proton / 'version').read_text().split()[-1]}, in {proton}"))
+    except LauncherError as e:
+        out.append(("GE-Proton", False, str(e)))
+    last = read_json(LAST)
+    if last:
+        ok = last.get("ok") is True
+        out.append(("Last start", ok, (f"Ran through {last.get('proton')}" if ok else
+                                       "The game did NOT run through GE-Proton") + f", {last.get('time')}"))
+    else:
+        out.append(("Last start", None, "Start the game once to confirm that it uses GE-Proton"))
+    try:
+        out.append(("umu", True, find_umu()))
+    except LauncherError as e:
+        out.append(("umu", False, str(e)))
+    icds = [f for d in ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d",
+                        "/run/opengl-driver/share/vulkan/icd.d") for f in Path(d).glob("*.json")]
+    out.append(("Vulkan", bool(icds), "Driver found" if icds else
+                "No Vulkan driver found. Install the one for your graphics card."))
+    out.append(("Free space", None, gb(shutil.disk_usage(nearest(PREFIX)).free)))
+    return out
+
+
+# --- window
+
+CSS = """
+window.launcher { background: #01050b; }
+.row, .text, .tab, .help, .small, .num { font-family: "Bitstream Vera Sans", "DejaVu Sans", Verdana, sans-serif;
+  text-shadow: 1px 0 #00121c, -1px 0 #00121c, 0 1px #00121c, 0 -1px #00121c, 1px 2px 1px #000; }
+.row { background: none; border: none; box-shadow: none; outline: none; min-height: 0;
+  padding: 0; border-radius: 0; font-size: 17px; font-weight: normal; color: #b9dfe6; }
+.row.on { color: #ffffff; }
+.row .value { color: #d6eef2; font-size: 15px; }
+.row.on .value { color: #ffe27a; }
+.row .arrow { color: #3c7f90; font-size: 15px; }
+.row.on .arrow { color: #ff9d1e; }
+.row:disabled, .row:disabled label { color: #5d8791; filter: none; }
+.num { font-weight: bold; font-size: 16px; color: #d6eef2; }
+.row.on .num { color: #ffe27a; }
+.num.big { font-size: 30px; color: #ffe27a; }
+.tab { font-size: 12px; font-weight: bold; color: #f2feff; }
+.text { font-size: 16px; color: #e8f8fa; }
+.help { font-size: 14px; color: #d3edf1; }
+.small { font-size: 12px; color: #b9dfe6; }
+.launcher scrollbar, .launcher scrollbar trough { background: none; border: none; box-shadow: none; padding: 0; margin: 0; }
+.launcher scrollbar slider { min-width: 5px; min-height: 20px; margin: 0; border: none; border-radius: 0; background: #4fb4c6; }
+.launcher scrollbar slider:hover { background: #ff9d1e; }
+"""
+W, H = 800, 560
+PLANET = (610, 912, 600)            # centre x, y and radius
+
+
+def noise(n, seed, cells, lift=1.0):
+    """n x n bytes of smooth noise (stride n, a multiple of 4)."""
+    import cairo, random
+    rnd = random.Random(seed)
+    out = cairo.ImageSurface(cairo.FORMAT_A8, n, n)
+    cr = cairo.Context(out)
+    cr.set_operator(cairo.OPERATOR_ADD)
+    weight = [.62 ** i for i in range(len(cells))]
+    for c, a in zip(cells, weight):
+        c += -c % 4
+        small = cairo.ImageSurface.create_for_data(bytearray(rnd.randbytes(c * c)), cairo.FORMAT_A8, c, c, c)
+        p = cairo.SurfacePattern(small)
+        p.set_filter(cairo.FILTER_BILINEAR)
+        p.set_extend(cairo.EXTEND_REPEAT)
+        m = cairo.Matrix()
+        m.translate(rnd.random() * c, rnd.random() * c)
+        m.rotate(rnd.random() * 6)      # hides the square grid
+        m.scale(c / n, c / n)
+        p.set_matrix(m)
+        cr.set_source(p)
+        cr.paint_with_alpha(min(1, lift * a / sum(weight)))
+    out.flush()
+    return bytes(out.get_data())
+
+
+def colour_map(data, n, stops):
+    """Noise bytes to a premultiplied image through (level, r, g, b, a) stops."""
+    import cairo
+    from bisect import bisect_right
+    levels = [s[0] for s in stops]
+    luts = [bytearray(256) for _ in range(4)]
+    for v in range(256):
+        i = min(max(bisect_right(levels, v) - 1, 0), len(stops) - 2)
+        a, b = stops[i], stops[i + 1]
+        k = min(max((v - a[0]) / (b[0] - a[0]), 0), 1)
+        r, g, bl, al = (a[j] + (b[j] - a[j]) * k for j in range(1, 5))
+        for lut, c in zip(luts, (bl * al, g * al, r * al, al)):     # B G R A in memory
+            lut[v] = round(255 * c)
+    out = bytearray(n * n * 4)
+    for i, lut in enumerate(luts):
+        out[i::4] = data.translate(bytes(lut))
+    return cairo.ImageSurface.create_for_data(out, cairo.FORMAT_ARGB32, n, n, n * 4)
+
+
+def globe(flat, size):
+    """Wrap a flat map on a ball seen from far away: one-pixel rings, squeezed to the edge."""
+    import cairo
+    from math import asin, pi
+    out = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(out)
+    n, mid = flat.get_width(), size / 2
+    cr.translate(mid, mid)
+    p = cairo.SurfacePattern(flat)
+    p.set_filter(cairo.FILTER_BILINEAR)
+    for r in range(int(mid * .5), int(mid)):    # the inner half is never on screen
+        s = asin(min((r + .5) / mid, 1)) / (pi / 2) * (n / 2 - 2) / (r + .5)
+        p.set_matrix(cairo.Matrix(s, 0, 0, s, n / 2, n / 2))
+        cr.set_source(p)
+        cr.arc(0, 0, r + .5, 0, 2 * pi)
+        cr.set_line_width(1.6)
+        cr.stroke()
+    return out
+
+
+def paint_space(cr):
+    import cairo, random
+    from math import pi
+    g = cairo.LinearGradient(0, 0, 0, H)
+    for stop, rgb in ((0, (.004, .012, .035)), (.55, (.008, .05, .09)), (1, (.01, .09, .12))):
+        g.add_color_stop_rgb(stop, *rgb)
+    cr.set_source(g)
+    cr.paint()
+    n = 256
+    for seed, rgb, a, w in ((5, (.10, .42, .55), .55, 1100), (9, (.22, .20, .55), .40, 900)):
+        cloud = colour_map(noise(n, seed, (3, 7, 15, 31, 63)), n,
+                           ((95, *rgb, 0), (150, *rgb, .35), (205, *rgb, .9)))
+        cr.save()
+        cr.scale(w / n, w / n * .7)
+        cr.set_source_surface(cloud)
+        cr.paint_with_alpha(a)
+        cr.restore()
+    rnd = random.Random(21)
+    for _ in range(330):
+        x, y, m = rnd.random() * W, rnd.random() * H, rnd.random() ** 5
+        cr.set_source_rgba(*rnd.choice(((1, 1, 1), (.7, .9, 1), (1, .9, .75))), .18 + .8 * m)
+        cr.arc(x, y, .5 + .75 * m, 0, 2 * pi)
+        cr.fill()
+
+
+def paint_air(cr):
+    """Night side, atmosphere and the light coming over the edge of the planet."""
+    import cairo
+    from math import pi
+    x, y, r = PLANET
+    cr.arc(x, y, r + .5, 0, 2 * pi)
+    g = cairo.RadialGradient(x - 40, y - 110, r * .62, x, y, r)
+    for stop, a in ((0, .90), (.5, .66), (.8, .22), (1, 0)):
+        g.add_color_stop_rgba(stop, 0, .02, .05, a)
+    cr.set_source(g)
+    cr.fill()
+    g = cairo.RadialGradient(x, y, r * .9, x, y, r * 1.13)
+    for stop, rgba in ((0, (.1, .6, .8, 0)), (.36, (.25, .8, .95, .30)), (.435, (.75, 1, 1, .85)),
+                       (.47, (.35, .85, 1, .48)), (.62, (.1, .5, .8, .17)), (1, (0, .2, .5, 0))):
+        g.add_color_stop_rgba(stop, *rgba)
+    cr.set_operator(cairo.OPERATOR_ADD)
+    cr.set_source(g)
+    cr.paint()
+    for gx, gy, rad, rgb, a in ((560, 312, 330, (.10, .50, .62), .50), (560, 312, 120, (.55, .9, 1), .45),
+                                (560, 312, 34, (1, .97, .85), .9)):
+        cr.save()
+        cr.translate(gx, gy)
+        cr.scale(1, .62)
+        g = cairo.RadialGradient(0, 0, 0, 0, 0, rad)
+        g.add_color_stop_rgba(0, *rgb, a)
+        g.add_color_stop_rgba(.35, *rgb, a * .35)
+        g.add_color_stop_rgba(1, *rgb, 0)
+        cr.set_source(g)
+        cr.paint()
+        cr.restore()
+
+
+def paint_station(cr):
+    """The hull of a colony ship overhead, running away to the left."""
+    import cairo, random
+    rnd = random.Random(4)
+    vx, vy = 250, 168                       # vanishing point
+
+    def at(x, y, k):                        # point on the right edge, moved k of the way there
+        return x + (vx - x) * k, y + (vy - y) * k
+
+    def plate(y0, y1, k0, k1, top, low, edge=.0):
+        q = [at(W + 40, y0, k0), at(W + 40, y0, k1), at(W + 40, y1, k1), at(W + 40, y1, k0)]
+        cr.move_to(*q[0])
+        for p in q[1:]:
+            cr.line_to(*p)
+        cr.close_path()
+        g = cairo.LinearGradient(0, min(p[1] for p in q), 0, max(p[1] for p in q))
+        g.add_color_stop_rgb(0, *top)
+        g.add_color_stop_rgb(1, *low)
+        cr.set_source(g)
+        cr.fill()
+        if edge:
+            cr.move_to(*q[3])
+            cr.line_to(*q[2])
+            cr.set_source_rgba(.45, .95, 1, edge)
+            cr.set_line_width(1.4)
+            cr.stroke()
+
+    def tower(k, y, down, wide):            # hanging tower: lit side, dark end, narrow foot
+        a, b, z = at(W + 40, y, k), at(W + 40, y, k + wide), 1 - k
+        foot, slope = down * z, (a[0] - b[0]) * .16
+        c = (a[0] - slope * 2.2, a[1] + foot)
+        d = (b[0] + slope * .6, b[1] + foot * .93)
+        mid = (a[0] - (a[0] - b[0]) * .30, a[1]), (c[0] - (c[0] - d[0]) * .22, c[1] + 3 * z)
+        for shape, left, right in (((b, mid[0], mid[1], d), (.16, .42, .48), (.05, .17, .22)),
+                                   ((mid[0], a, c, mid[1]), (.02, .07, .10), (.01, .03, .05))):
+            for p in shape:
+                cr.line_to(*p)
+            cr.close_path()
+            g = cairo.LinearGradient(shape[0][0], 0, shape[1][0], 0)
+            g.add_color_stop_rgb(0, *left)
+            g.add_color_stop_rgb(1, *right)
+            cr.set_source(g)
+            cr.fill()
+        for level in (.30, .62):            # collars
+            cr.move_to(b[0] + (d[0] - b[0]) * level, b[1] + (d[1] - b[1]) * level)
+            cr.line_to(mid[0][0] + (mid[1][0] - mid[0][0]) * level, mid[0][1] + (mid[1][1] - mid[0][1]) * level)
+            cr.line_to(a[0] + (c[0] - a[0]) * level, a[1] + (c[1] - a[1]) * level)
+            cr.set_source_rgba(.5, .95, 1, .45)
+            cr.set_line_width(2.4 * z + .3)
+            cr.stroke()
+        for _ in range(int(26 * z)):
+            u, v = .1 + .7 * rnd.randrange(5) / 5, .12 + .78 * rnd.randrange(10) / 10
+            x0, x1 = b[0] + (d[0] - b[0]) * v, mid[0][0] + (mid[1][0] - mid[0][0]) * v
+            cr.rectangle(x0 + (x1 - x0) * u, b[1] + foot * v, 2.8 * z + .4, 2 * z + .4)
+            cr.set_source_rgba(*rnd.choice(((1, .86, .5), (.75, 1, 1))), .85)
+            cr.fill()
+        cr.move_to((c[0] + d[0]) / 2, c[1])
+        cr.rel_line_to(0, 16 * z)
+        cr.set_source_rgba(.4, .8, .9, .7)
+        cr.set_line_width(1)
+        cr.stroke()
+
+    for k, d, wd in ((.76, 90, .05), (.58, 120, .08), (.34, 74, .11), (.10, 118, .13)):
+        tower(k, 122, d, wd)
+    plate(-150, 44, 0, .93, (.01, .03, .05), (.03, .09, .13))
+    plate(44, 60, 0, .945, (.14, .34, .40), (.05, .14, .18))
+    plate(60, 112, 0, .93, (.012, .04, .06), (.04, .12, .16))
+    plate(112, 128, 0, .955, (.10, .27, .33), (.03, .09, .12), .75)
+    k = 0
+    while k < .9:                           # panel joints and window rows, closer with distance
+        for y0, y1 in ((-150, 44), (60, 112)):
+            cr.move_to(*at(W + 40, y0, k))
+            cr.line_to(*at(W + 40, y1, k))
+            cr.set_source_rgba(.3, .75, .85, .13)
+            cr.set_line_width(1)
+            cr.stroke()
+        for y in (-12, 6, 76, 90):
+            for i in range(9):
+                if rnd.random() < .5:
+                    x, yy = at(W + 40, y, k + (1 - k) * .012 * (i + 1))
+                    s = 1 - k
+                    cr.rectangle(x, yy, 3.6 * s + .4, 2.8 * s + .4)
+                    cr.set_source_rgba(*rnd.choice(((1, .84, .5), (1, .93, .75), (.55, .95, 1))), .85)
+                    cr.fill()
+        k += (1 - k) * .13
+
+
+def outline(cr, x, y, w, h, cut, small=4):
+    """Window shape: big cuts top left and bottom right."""
+    cr.new_path()
+    for px, py in ((x + cut, y), (x + w - small, y), (x + w, y + small), (x + w, y + h - cut),
+                   (x + w - cut, y + h), (x + small, y + h), (x, y + h - small), (x, y + cut)):
+        cr.line_to(px, py)
+    cr.close_path()
+
+
+def paint_panel(cr, w, h, tab):
+    """Glass window with a double border; tab is the width of its header tab, or 0."""
+    import cairo
+    from math import cos, pi, sin
+    top = 20 if tab else 1
+    if tab:
+        cr.move_to(1.5, top + 14)
+        for p in ((1.5, 9), (9, 1.5), (tab - 16, 1.5), (tab + 2, top)):
+            cr.line_to(*p)
+        cr.line_to(16, top)
+        cr.close_path()
+        g = cairo.LinearGradient(0, 0, 0, top + 6)
+        g.add_color_stop_rgba(0, .16, .66, .76, .95)
+        g.add_color_stop_rgba(1, .03, .30, .42, .92)
+        cr.set_source(g)
+        cr.fill_preserve()
+        cr.set_source_rgba(.62, .97, 1, .95)
+        cr.set_line_width(1.3)
+        cr.stroke()
+    box = (1.5, top + .5, w - 3, h - top - 2)
+    outline(cr, *box, 14)
+    g = cairo.LinearGradient(0, top, 0, h)
+    g.add_color_stop_rgba(0, .02, .25, .34, .80)
+    g.add_color_stop_rgba(.5, .01, .14, .22, .80)
+    g.add_color_stop_rgba(1, .01, .19, .27, .84)
+    cr.set_source(g)
+    cr.fill_preserve()
+    cr.save()
+    cr.clip()
+    r = 15                                  # faint honeycomb
+    for row in range(int(h / (r * 1.5)) + 2):
+        for col in range(int(w / (r * 1.732)) + 2):
+            cx, cy = (col + row % 2 / 2) * r * 1.732, row * r * 1.5
+            for i in range(4):
+                cr.line_to(cx + r * sin(i * pi / 3), cy + r * cos(i * pi / 3))
+            cr.new_sub_path()
+    g = cairo.LinearGradient(0, 0, w, h)
+    g.add_color_stop_rgba(0, .4, .9, 1, 0)
+    g.add_color_stop_rgba(1, .4, .9, 1, .13)
+    cr.set_source(g)
+    cr.set_line_width(1)
+    cr.stroke()
+    cr.restore()
+    outline(cr, *box, 14)
+    cr.set_source_rgba(.2, .8, 1, .20)
+    cr.set_line_width(3)
+    cr.stroke_preserve()
+    cr.set_source_rgba(.60, .96, 1, .95)
+    cr.set_line_width(1.3)
+    cr.stroke()
+    outline(cr, box[0] + 4, box[1] + 4, box[2] - 8, box[3] - 8, 12, 3)
+    cr.set_source_rgba(.30, .78, .88, .50)
+    cr.set_line_width(1)
+    cr.stroke()
+
+
+def paint_bar(cr, w, h):
+    """Bar behind the selected line."""
+    import cairo
+    cr.move_to(8, 2)
+    for p in ((w - 2, 2), (w - 2, h - 11), (w - 11, h - 2), (2, h - 2), (2, 8)):
+        cr.line_to(*p)
+    cr.close_path()
+    g = cairo.LinearGradient(0, 0, 0, h)
+    for stop, rgba in ((0, (.20, .78, .86, .95)), (.48, (.06, .52, .66, .92)), (.52, (.03, .42, .57, .92)),
+                       (1, (.05, .56, .68, .92))):
+        g.add_color_stop_rgba(stop, *rgba)
+    cr.set_source(g)
+    cr.fill_preserve()
+    cr.set_source_rgba(.75, 1, 1, .95)
+    cr.set_line_width(1.2)
+    cr.stroke()
+
+
+def paint_glow(cr, w, h):
+    """Light that swells and fades on the selected bar."""
+    import cairo
+    g = cairo.LinearGradient(0, 0, w, 0)
+    for stop, a in ((0, .55), (.35, .22), (1, .05)):
+        g.add_color_stop_rgba(stop, .75, 1, 1, a)
+    cr.set_source(g)
+    cr.rectangle(3, 3, w - 6, h - 6)
+    cr.fill()
+
+
+def paint_cursor(cr, w, h):
+    import cairo
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    def arrow():
+        cr.move_to(4, 3)
+        cr.line_to(w - 3, h / 2)
+        cr.line_to(4, h - 3)
+        cr.line_to(7.5, h / 2)
+        cr.close_path()
+    arrow()
+    cr.set_source_rgb(.25, .07, 0)
+    cr.set_line_width(4)
+    cr.stroke()
+    arrow()
+    g = cairo.LinearGradient(0, 2, 0, h - 2)
+    for stop, rgb in ((0, (1, .95, .45)), (.5, (1, .72, .08)), (1, (.95, .33, .02))):
+        g.add_color_stop_rgb(stop, *rgb)
+    cr.set_source(g)
+    cr.fill()
+
+
+GAUGES = {"green": ((.80, 1, .55), (.25, .85, .22), (.04, .42, .16)),
+          "blue": ((.70, .95, 1), (.16, .62, 1), (.03, .22, .62)),
+          "gold": ((1, .97, .65), (1, .70, .10), (.78, .28, .02))}
+
+
+def paint_gauge(cr, w, h, colour, fill, parts):
+    """HUD bar with slanted ends. fill is 0..1; parts is the number of segments."""
+    import cairo
+    lean = h * .55
+    def slab(x0, x1, y0, y1):
+        a, b = lean * (h - y0) / h, lean * (h - y1) / h
+        cr.move_to(x0 + a, y0)
+        cr.line_to(x1 + a, y0)
+        cr.line_to(x1 + b, y1)
+        cr.line_to(x0 + b, y1)
+        cr.close_path()
+    end = w - lean - 1
+    slab(1, end, 1, h - 1)
+    cr.set_source_rgba(0, .05, .09, .92)
+    cr.fill_preserve()
+    cr.set_source_rgba(.62, .95, 1, .95)
+    cr.set_line_width(1.2)
+    cr.stroke()
+    x0, x1 = 4, end - 3
+    if fill > 0:
+        g = cairo.LinearGradient(0, 3, 0, h - 3)
+        light, mid, dark = GAUGES[colour]
+        for stop, rgb in ((0, mid), (.22, light), (.5, mid), (1, dark)):
+            g.add_color_stop_rgb(stop, *rgb)
+        slab(x0, x0 + (x1 - x0) * fill, 3.5, h - 3.5)
+        cr.set_source(g)
+        cr.fill()
+    for i in range(1, parts):
+        x = x0 + (x1 - x0) * i / parts
+        slab(x - .8, x + .8, 3, h - 3)
+    cr.set_source_rgba(0, .06, .10, .9)
+    cr.fill()
+
+
+def paint_mark(cr, w, h, ok):
+    """Result of a check: green tick, red cross, or grey dash for information."""
+    import cairo
+    from math import pi
+    light, dark = {True: ((.45, .95, .40), (.05, .45, .18)), False: ((1, .45, .35), (.62, .06, .06)),
+                   None: ((.55, .68, .72), (.20, .32, .37))}[ok]
+    cr.arc(w / 2, h / 2, w / 2 - 1, 0, 2 * pi)
+    g = cairo.LinearGradient(0, 0, 0, h)
+    g.add_color_stop_rgb(0, *light)
+    g.add_color_stop_rgb(1, *dark)
+    cr.set_source(g)
+    cr.fill_preserve()
+    cr.set_source_rgba(0, .06, .10, .9)
+    cr.set_line_width(1.2)
+    cr.stroke()
+    for line in {True: ((.28, .52, .44, .68, .73, .34),), False: ((.32, .32, .68, .68), (.68, .32, .32, .68)),
+                 None: ((.30, .50, .70, .50),)}[ok]:
+        for x, y in zip(line[::2], line[1::2]):
+            cr.line_to(x * w, y * h)
+        cr.new_sub_path()
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_width(2)
+    cr.set_source_rgb(1, 1, 1)
+    cr.stroke()
+
+
+def paint_title(cr, w, h):
+    import cairo
+    cr.select_font_face("Liberation Serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(35)
+    g = cairo.LinearGradient(0, 0, w, 0)            # streak of light behind the name
+    for stop, a in ((0, 0), (.12, .85), (.5, .3), (1, 0)):
+        g.add_color_stop_rgba(stop, .45, .9, 1, a)
+    cr.set_source(g)
+    cr.move_to(0, 29)
+    cr.curve_to(w * .1, 24, w * .5, 27, w, 29)
+    cr.curve_to(w * .5, 31, w * .1, 34, 0, 29)
+    cr.fill()
+    cr.save()
+    cr.translate(8, 39)
+    cr.scale(1.42, 1)
+    x = 0
+    for ch in "EPHINEA":
+        cr.move_to(x, 0)
+        cr.text_path(ch)
+        x += cr.text_extents(ch).x_advance + 1.5
+    cr.restore()
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    for width, rgba in ((11, (.1, .6, .9, .12)), (7, (.1, .65, .95, .22)), (4, (0, .10, .22, 1))):
+        cr.set_line_width(width)
+        cr.set_source_rgba(*rgba)
+        cr.stroke_preserve()
+    g = cairo.LinearGradient(0, 14, 0, 43)
+    for stop, rgb in ((0, (1, 1, 1)), (1, (.84, .95, .98))):
+        g.add_color_stop_rgb(stop, *rgb)
+    cr.set_source(g)
+    cr.fill()
+    cr.select_font_face("Bitstream Vera Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(9.5)
+    x = 9
+    for ch in "PHANTASY STAR ONLINE  BLUE BURST":
+        cr.move_to(x, 57)
+        cr.text_path(ch)
+        x += cr.text_extents(ch).x_advance + .7
+    cr.set_line_width(3)
+    cr.set_source_rgba(0, .06, .12, .9)
+    cr.stroke_preserve()
+    cr.set_source_rgb(.72, .93, .97)
+    cr.fill()
+
+
+def run_gui():
+    import cairo, gi, threading
+    from math import cos, pi, sin
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Graphene", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
+    app_id = "net.pioneer2.EphineaLauncher"
+    GLib.set_prgname(app_id)        # taskbar icon and grouping on X11
+
+    def to_texture(surface):
+        surface.flush()
+        return Gdk.MemoryTexture.new(surface.get_width(), surface.get_height(),
+                                     Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                     GLib.Bytes.new(bytes(surface.get_data())), surface.get_stride())
+
+    def rect(x, y, w, h):
+        return Graphene.Rect().init(x, y, w, h)
+
+    cache = {}
+
+    def picture(scale, paint, w, h, *args):
+        """Paint once per size; GTK keeps the result on the graphics card."""
+        key = (scale, paint, w, h, *args)
+        if key not in cache:
+            s = cairo.ImageSurface(cairo.FORMAT_ARGB32, round(w * scale), round(h * scale))
+            cr = cairo.Context(s)
+            cr.scale(scale, scale)
+            paint(cr, w, h, *args)
+            cache[key] = to_texture(s)
+        return cache[key]
+
+    class Art(Gtk.Widget):
+        """A fixed-size painted picture."""
+        def __init__(self, w, h, paint, *args):
+            super().__init__(can_target=False, width_request=w, height_request=h)
+            self.what = (paint, w, h, *args)
+
+        def change(self, *args):
+            new = (*self.what[:3], *args)
+            if new != self.what:
+                self.what = new
+                self.queue_draw()
+
+        def do_snapshot(self, snap):
+            paint, w, h, *args = self.what
+            snap.append_texture(picture(self.get_scale_factor(), paint, w, h, *args), rect(0, 0, w, h))
+
+    class Scene(Gtk.Widget):
+        """Space, the turning planet and the ship. Everything is painted once, then only moved."""
+        def __init__(self):
+            super().__init__(can_target=False, width_request=W, height_request=H)
+            self.time = 0.0
+            def layer(paint):
+                s = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+                paint(cairo.Context(s))
+                return to_texture(s)
+            n, size = 512, PLANET[2]            # half resolution: soft, like the consoles
+            land = colour_map(noise(n, 12, (12, 24, 48, 96, 192, 384)), n, (
+                (0, .01, .10, .20, 1), (118, .02, .24, .36, 1), (128, .08, .46, .52, 1),
+                (131, .20, .42, .26, 1), (150, .30, .48, .24, 1), (185, .55, .55, .38, 1), (255, .8, .8, .7, 1)))
+            cloud = colour_map(noise(n, 33, (10, 28, 60, 120, 240)), n, (
+                (0, 1, 1, 1, 0), (126, .9, 1, 1, 0), (160, .95, 1, 1, .7), (255, 1, 1, 1, 1)))
+            self.space, self.air = layer(paint_space), layer(paint_air)
+            self.station = layer(paint_station)
+            self.land, self.cloud = to_texture(globe(land, size)), to_texture(globe(cloud, size))
+
+        def do_snapshot(self, snap):
+            t, full = self.time, rect(0, 0, W, H)
+            x, y, r = PLANET
+            snap.push_clip(full)
+            snap.append_texture(self.space, full)
+            for ball, speed in ((self.land, .22), (self.cloud, .34)):
+                snap.save()
+                snap.translate(Graphene.Point().init(x, y))
+                snap.rotate(t * speed % 360)        # degrees
+                snap.append_texture(ball, rect(-r, -r, 2 * r, 2 * r))
+                snap.restore()
+            snap.append_texture(self.air, full)
+            snap.append_texture(self.station, full)
+            for lx, ly, rgb, phase in LAMPS:
+                a = max(0, sin(t * 1.3 + phase)) ** 3
+                if a > .02:
+                    snap.push_opacity(a)
+                    snap.append_texture(picture(1, paint_lamp, 24, 24, rgb), rect(lx - 12, ly - 12, 24, 24))
+                    snap.pop()
+            snap.pop()
+
+    LAMPS = ((733, 247, (1, .35, .2), 0), (598, 195, (1, .35, .2), 1.2), (468, 205, (1, .35, .2), 2.4),
+             (373, 181, (1, .35, .2), 3.6))
+
+    def paint_lamp(cr, w, h, rgb):
+        g = cairo.RadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2)
+        for stop, c, a in ((0, (1, 1, 1), 1), (.18, rgb, .8), (1, rgb, 0)):
+            g.add_color_stop_rgba(stop, *c, a)
+        cr.set_source(g)
+        cr.paint()
+
+    class Row(Gtk.Button):
+        """A menu line. The selected one has the bar and the cursor."""
+        def __init__(self, title, info="", action=None, height=37):
+            super().__init__(css_classes=["row"], height_request=height, action_name=action and "win." + action)
+            self.title, self.info = title, info
+            self.box = Gtk.Box(margin_start=38, margin_end=14)
+            self.heading = Gtk.Label(label=title, xalign=0, hexpand=True)
+            self.box.append(self.heading)
+            self.set_child(self.box)
+            self.name(title)
+            move = Gtk.EventControllerMotion()
+            move.connect("motion", lambda *_: self.get_root().moved and self.grab_focus())
+            self.add_controller(move)
+
+        def change(self, title, info):
+            self.title, self.info = title, info
+            self.heading.set_label(title)
+            self.name(title)
+
+        def name(self, text):
+            self.update_property([Gtk.AccessibleProperty.LABEL], [text])
+
+        def do_snapshot(self, snap):
+            win = self.get_root()
+            if win and win.selected is self and self.get_sensitive():
+                w, h, k, t = self.get_width(), self.get_height(), self.get_scale_factor(), win.scene.time
+                snap.append_texture(picture(k, paint_bar, w, h), rect(0, 0, w, h))
+                snap.push_opacity(.5 + .5 * sin(t * 2.6))
+                snap.append_texture(picture(k, paint_glow, w, h), rect(0, 0, w, h))
+                snap.pop()
+                snap.append_texture(picture(k, paint_cursor, 18, 18),
+                                    rect(12 + 1.6 * cos(t * 2.6), (h - 18) / 2, 18, 18))
+            Gtk.Button.do_snapshot(self, snap)
+
+    class Option(Row):
+        """A setting: left/right (or click) changes the value."""
+        def __init__(self, title, info, choices, current, to_values, gauge=None):
+            super().__init__(title, info)
+            choices = dict(choices)
+            choices.setdefault(current, "Current setting")   # never lose an unlisted value
+            self.keys, self.names = list(choices), list(choices.values())
+            self.index, self.to_values = self.keys.index(current), to_values
+            self.saved, self.gauge, self.click_x = self.index, None, None
+            self.box.append(Gtk.Label(label="◀", css_classes=["arrow"]))
+            if gauge:
+                self.colour = gauge
+                self.gauge = Art(210, 18, paint_gauge, gauge, 0, 10)
+                self.gauge.set_valign(Gtk.Align.CENTER)
+                self.gauge.set_margin_start(10)
+                self.box.append(self.gauge)
+            self.value = Gtk.Label(css_classes=["num" if gauge else "value"], width_request=44 if gauge else 262,
+                                   margin_end=6 if gauge else 0, margin_start=6 if gauge else 0)
+            self.box.append(self.value)
+            self.box.append(Gtk.Label(label="▶", css_classes=["arrow"]))
+            self.show_value()
+            press = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+            press.connect("pressed", lambda _g, _n, x, _y: setattr(self, "click_x", x))
+            self.add_controller(press)
+            self.connect("clicked", self.clicked_at)
+
+        def clicked_at(self, _button):
+            x, self.click_x = self.click_x, None
+            if x is None:
+                return self.step(1, True)
+            part = self.gauge or self.value
+            ok, b = part.compute_bounds(self)
+            inside = (x - b.get_x()) / b.get_width() if ok else 1
+            if self.gauge and 0 <= inside <= 1:     # straight to the level under the pointer
+                self.index = min(int(inside * 10 + .7), 10)
+                self.show_value()
+            else:
+                self.step(-1 if -.2 < inside < 0 else 1, True)
+
+        def step(self, n, wrap=False):
+            last = len(self.keys) - 1
+            if self.gauge and not wrap:
+                self.index = min(max(self.index + n, 0), last)
+            else:
+                self.index = (self.index + n) % (last + 1)
+            self.show_value()
+
+        def show_value(self):
+            self.value.set_label(self.names[self.index])
+            if self.gauge:
+                self.gauge.change(self.colour, self.level(), 10)
+            self.name(f"{self.title}: {self.names[self.index]}")
+
+        def level(self):
+            return min(max(self.keys[self.index], 0), 10) / 10
+
+        def values(self):
+            return self.to_values(self.keys[self.index])
+
+    def label(text="", css="text", **kw):
+        return Gtk.Label(label=text, css_classes=css.split(), **{"xalign": 0, **kw})
+
+    def wrapped(text="", css="help", **kw):
+        return label(text, css, **{"wrap": True, "wrap_mode": Pango.WrapMode.WORD_CHAR, "yalign": 0,
+                                   "max_width_chars": 10, "margin_start": 14, "margin_end": 14, **kw})
+
+    def panel(w, h, tab="", pad=12):
+        """(widget, box to fill). h includes the header tab."""
+        over = Gtk.Overlay(width_request=w, height_request=h)
+        heading = label(tab.upper(), "tab", margin_start=20, margin_top=4,
+                        halign=Gtk.Align.START, valign=Gtk.Align.START)
+        width = heading.measure(Gtk.Orientation.HORIZONTAL, -1)[1] + 34 if tab else 0
+        over.set_child(Art(w, h, paint_panel, width))
+        if tab:
+            over.add_overlay(heading)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=pad, margin_end=pad,
+                       margin_top=pad + (20 if tab else 0), margin_bottom=pad)
+        over.add_overlay(body)
+        return over, body
+
+    class Window(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Ephinea PSOBB", resizable=False)
+            self.add_css_class("launcher")      # keeps the styles off the folder dialog
+            self.options, self.rows, self.scrollers, self.back_to = [], {}, {}, "main"
+            self.proc = self.updating = self.selected = self.pointer = None
+            self.moved, self.timer = False, 0
+            self.folder = self.installing = self.job = None     # job: (folder, page to return to)
+            self.asking = self.stopping = self.closing = self.choosing = False
+            self.checks = 0
+            self.scene = Scene()
+            self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=160)
+            helper, body = panel(720, 50, pad=10)
+            self.info = label(css="help", margin_start=12, vexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            body.append(self.info)
+            base = Gtk.Fixed()
+            base.put(helper, 40, 486)
+            base.put(Art(390, 72, paint_title), 34, 24)
+            overlay = Gtk.Overlay(child=self.scene)
+            overlay.add_overlay(base)
+            overlay.add_overlay(self.stack)
+            self.set_child(overlay)
+            self.build_main()
+            self.build_update()
+            self.build_message()
+            self.build_setup()
+            self.build_install()
+            self.build_system()
+
+            keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+            keys.connect("key-pressed", self.on_key)
+            self.add_controller(keys)
+            motion = Gtk.EventControllerMotion(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+            motion.connect("motion", self.on_motion)
+            self.add_controller(motion)
+            self.connect("notify::focus-widget", self.on_focus)
+            self.connect("close-request", self.on_close)
+            for name, fn in (("play", self.start), ("display", lambda: self.open("display")),
+                             ("audio", lambda: self.open("audio")), ("update", self.update),
+                             ("site", lambda: Gtk.UriLauncher.new(SITE).launch(self, None, None)),
+                             ("setup", self.open_setup), ("install", self.open_install),
+                             ("change", self.change_folder), ("begin", self.begin),
+                             ("existing", self.use_existing), ("system", self.open_system),
+                             ("repair", self.repair), ("retry", self.retry), ("cancel", self.cancel),
+                             ("back", self.back), ("quit", self.close)):
+                a = Gio.SimpleAction.new(name, None)
+                a.connect("activate", self.on_action, fn)
+                self.add_action(a)
+            if installed():
+                self.enter()
+            else:
+                self.open_setup()
+            if Gtk.Settings.get_default().props.gtk_enable_animations:
+                self.connect("map", self.animate, True)
+                self.connect("unmap", self.animate, False)
+
+        # --- pages
+
+        def add(self, name, w, h, tab, y=112):
+            old = self.stack.get_child_by_name(name)
+            if old:
+                self.stack.remove(old)
+            page = Gtk.Fixed()
+            widget, body = panel(w, h, tab)
+            page.put(widget, 40, y)
+            self.stack.add_named(page, name)
+            self.rows[name] = []
+            return page, body
+
+        def scroll(self, name, child, **kw):
+            """Room for text of any length; Page Up and Page Down move it."""
+            self.scrollers[name] = Gtk.ScrolledWindow(child=child, vexpand=True, focusable=False,
+                                                      overlay_scrolling=False,      # shows that there is more
+                                                      hscrollbar_policy=Gtk.PolicyType.NEVER, **kw)
+            return self.scrollers[name]
+
+        def fill(self, name, body, rows):
+            for row in rows:
+                body.append(row)
+                self.rows[name].append(row)
+
+        def build_main(self):
+            page, body = self.add("main", 300, 303, "Main Menu")
+            self.fill("main", body, [Row(title, info, action) for title, action, info in (
+                ("Start Game", "play", "Connect to the Ephinea server and play."),
+                ("Display Settings", "display", "Screen mode, resolution, renderer and image quality."),
+                ("Audio Settings", "audio", "Volume of the music and the sound effects."),
+                ("Update Game", "update", "Check the game files and download what is new."),
+                ("System Check", "system", "See what the game runs on, repair it or choose another copy."),
+                ("Website", "site", "Open the Ephinea website in your browser."),
+                ("Exit", "quit", "Close the launcher."))])
+            widget, body = panel(268, 138, "Status")
+            self.status = [label(css="small", margin_start=8, ellipsize=Pango.EllipsizeMode.END) for _ in range(3)]
+            for x in self.status:
+                body.append(x)
+            self.levels = []
+            for name, colour in (("Music", "green"), ("Effects", "blue")):
+                line = Gtk.Box(margin_start=8, margin_top=5)
+                gauge, number = Art(136, 12, paint_gauge, colour, 0, 10), label(css="small", xalign=1, hexpand=True)
+                gauge.set_valign(Gtk.Align.CENTER)
+                for x in (label(name, "small", width_request=60), gauge, number):
+                    line.append(x)
+                number.set_margin_end(10)
+                body.append(line)
+                self.levels.append((gauge, number))
+            page.put(widget, 492, 336)
+            self.status_panel = widget
+
+        def build_options(self):
+            data = REG.read_bytes()
+            get = lambda key, name, d=0: read_dword(data, key, name, d)
+            one = lambda name: lambda v: {(EPH, name): v}
+            size = (get(EPH, "NEW_RES_WIDTH", 1024), get(EPH, "NEW_RES_HEIGHT", 768))
+            have = {k: n for k, (n, dll) in RENDERERS.items()
+                    if not dll or (GAME / "dxdg" / dll).exists()}
+            level = {n: str(n) for n in range(11)}
+            display = [
+                Option("Screen Mode", "How the game fills the screen.",
+                       MODES, (get(PSO, "WINDOW_MODE"), get(EPH, "CLASSIC_FULLSCREEN")),
+                       lambda v: {(PSO, "WINDOW_MODE"): v[0], (EPH, "CLASSIC_FULLSCREEN"): v[1]}),
+                Option("Resolution", "Size of the picture the game draws.",
+                       {s: f"{s[0]} × {s[1]}" for s in sorted({*SIZES, size})}, size,
+                       lambda v: {(EPH, "NEW_RES_WIDTH"): v[0], (EPH, "NEW_RES_HEIGHT"): v[1]}),
+                Option("Renderer", "Graphics system. Try another one if the game shows errors.",
+                       have, get(EPH, "USE_D3D9", 1), one("USE_D3D9")),
+                Option("Anti-aliasing", "Smooths jagged edges. SSAA looks best and is the slowest.",
+                       AA, get(EPH, "MSAA_QUALITY"), one("MSAA_QUALITY")),
+                Option("Texture Filtering", "Keeps floors and walls sharp in the distance.",
+                       AF, get(EPH, "AF_QUALITY"), one("AF_QUALITY"))]
+            audio = [
+                Option("Music", "Volume of the music.", level, get(EPH, "BGM_LEVEL", 6), one("BGM_LEVEL"), "green"),
+                Option("Effects", "Volume of the sound effects.", level, get(EPH, "SFX_LEVEL", 6),
+                       one("SFX_LEVEL"), "blue")]
+            for name, options in (("display", display), ("audio", audio)):
+                _page, body = self.add(name, 580, 48 + 37 * (len(options) + 1), name + " settings")
+                self.fill(name, body, options + [Row("Back", "Save and return to the main menu.", "back")])
+            self.options = display + audio
+
+        def build_update(self):
+            _page, body = self.add("update", 580, 206, "Update Game")
+            line = Gtk.Box(margin_start=14, margin_end=14)
+            self.state = label(hexpand=True)
+            self.percent = label(css="num big", xalign=1)
+            line.append(self.state)
+            line.append(self.percent)
+            body.append(line)
+            self.gauge = Art(528, 26, paint_gauge, "gold", 0, 20)
+            self.gauge.set_halign(Gtk.Align.CENTER)
+            self.gauge.set_margin_top(4)
+            body.append(self.gauge)
+            self.file = label(css="help", margin_start=14, margin_end=14, margin_top=10, max_width_chars=10,
+                              ellipsize=Pango.EllipsizeMode.MIDDLE, vexpand=True, valign=Gtk.Align.START)
+            body.append(self.file)
+            self.fill("update", body, [Row("Back", "Return to the main menu.", "back")])
+
+        def build_setup(self):
+            page, body = self.add("setup", 300, 155, "Setup")
+            self.fill("setup", body, [
+                Row("Install Game", "Download the game and set it up. You choose where it goes.", "install"),
+                Row("Use Existing Game", "Choose the folder of a game that is already installed.", "existing"),
+                Row("Exit", "", "back")])
+            widget, body = panel(268, 86, "Runs with")
+            self.engine = [label(css=css, margin_start=8, max_width_chars=10, ellipsize=Pango.EllipsizeMode.END)
+                           for css in ("text", "small")]
+            for x in self.engine:
+                body.append(x)
+            page.put(widget, 492, 388)
+
+        def build_install(self):
+            _page, body = self.add("install", 580, 296, "Install Game")
+            body.append(label("Location", "small", margin_start=14, margin_top=2))
+            self.place = label(margin_start=14, margin_end=14, margin_top=2, max_width_chars=10,
+                               ellipsize=Pango.EllipsizeMode.MIDDLE)
+            body.append(self.place)
+            self.verdict = wrapped()
+            body.append(self.scroll("install", self.verdict, margin_top=8, margin_bottom=14))
+            self.fill("install", body, [
+                Row("Start Install", "", "begin"),
+                Row("Change Location", "Choose another folder or drive for the game.", "change"),
+                Row("Back", "Return to the setup menu.", "back")])
+
+        def build_progress(self, tab):
+            _page, body = self.add("progress", 580, 250, tab)
+            line = Gtk.Box(margin_start=14, margin_end=14)
+            self.step = label(hexpand=True, margin_end=12, max_width_chars=10, ellipsize=Pango.EllipsizeMode.END)
+            self.done = label("0%", "num big", xalign=1)
+            line.append(self.step)
+            line.append(self.done)
+            body.append(line)
+            self.meter = Art(528, 26, paint_gauge, "gold", 0, 20)
+            self.meter.set_halign(Gtk.Align.CENTER)
+            self.meter.set_margin_top(4)
+            body.append(self.meter)
+            self.detail = wrapped(margin_top=10, vexpand=True, lines=2, ellipsize=Pango.EllipsizeMode.END)
+            self.question = wrapped("Stop installing? What is downloaded so far is kept.", "text",
+                                    margin_top=10, vexpand=True)
+            body.append(self.detail)
+            body.append(self.question)
+            self.fill("progress", body, [
+                Row("Cancel", "Stop the install. You can continue it later.", "cancel"),
+                Row("Keep Going", "Continue the install.", "back"),
+                Row("Stop", "Stop now. What is downloaded so far is kept.", "cancel")])
+
+        def build_system(self):
+            _page, body = self.add("system", 580, 342, "System Check")
+            self.results = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=14, margin_end=14)
+            body.append(self.scroll("system", self.results, margin_bottom=8))
+            self.fill("system", body, [
+                Row("Repair", "Run the install again on this game. Parts that are fine are skipped.", "repair"),
+                Row("Change Game", "Install the game elsewhere or use another copy. No files are moved.", "setup"),
+                Row("Back", "Return to the main menu.", "back")])
+
+        def build_message(self):
+            page = Gtk.Fixed()
+            self.message_page = page
+            self.stack.add_named(page, "message")
+            self.message = None
+
+        # --- moving around
+
+        def show(self, name):
+            if name == "main" and self.options:
+                mode, size, renderer = (o.names[o.index] for o in self.options[:3])
+                self.status[0].set_label(f"{size}  {mode}")
+                self.status[1].set_label(renderer)
+                self.status[2].set_label(proton_name() or "Proton not found")
+                for (gauge, number), o in zip(self.levels, self.options[-2:]):
+                    gauge.change(o.colour, o.level(), 10)
+                    number.set_label(str(o.keys[o.index]))
+            self.status_panel.set_visible(bool(self.options))
+            self.stack.set_visible_child_name(name)
+            self.usable(name)[0].grab_focus()
+            if self.selected:
+                self.info.set_label(self.selected.info)         # it may have changed
+
+        def usable(self, name):
+            return [r for r in self.rows[name] if r.get_visible() and r.get_sensitive()]
+
+        def enter(self):
+            """Read the settings of the current game and show the main menu."""
+            self.options = []
+            try:
+                self.build_options()
+            except (LauncherError, OSError) as e:
+                return self.error("Settings not available", str(e))
+            self.show("main")
+
+        def go(self, name):
+            if name == "main" and not installed():
+                name = "setup"
+            {"setup": self.open_setup, "install": self.open_install,
+             "system": self.open_system}.get(name, lambda: self.show(name))()
+
+        def open(self, name):
+            if not self.options:
+                try:
+                    self.build_options()
+                except (LauncherError, OSError) as e:
+                    return self.error("Settings not available", str(e))
+            self.show(name)
+
+        def back(self):
+            if self.installing:
+                return self.stopping or self.ask(not self.asking)
+            page = self.stack.get_visible_child_name()
+            if page == "main" or page == "setup" and not installed():
+                return self.close()
+            if page in ("display", "audio"):
+                try:
+                    self.save()
+                except (LauncherError, OSError) as e:
+                    return self.error("Settings not saved", str(e), page)
+            self.go({"message": self.back_to, "install": "setup", "setup": "system"}.get(page, "main"))
+
+        def on_action(self, action, _value, fn):
+            if self.updating or self.installing and action.get_name() not in ("cancel", "back", "quit"):
+                return
+            fn()
+
+        def on_close(self, *_):
+            """True keeps the window open."""
+            if self.installing:
+                self.closing = True
+                self.cancel()
+            return bool(self.updating or self.installing)
+
+        def on_key(self, _c, key, _code, _state):
+            left, right = (Gdk.KEY_Left, Gdk.KEY_KP_Left), (Gdk.KEY_Right, Gdk.KEY_KP_Right)
+            up, down = (Gdk.KEY_Up, Gdk.KEY_KP_Up), (Gdk.KEY_Down, Gdk.KEY_KP_Down)
+            if key == Gdk.KEY_Escape:
+                if not self.updating:
+                    self.back()
+            elif key in left + right:
+                if isinstance(self.get_focus(), Option):
+                    self.get_focus().step(1 if key in right else -1)
+            elif key in up + down:
+                rows = self.usable(self.stack.get_visible_child_name())
+                if rows and not self.updating:
+                    n = 1 if key in down else -1
+                    now = rows.index(self.selected) if self.selected in rows else -n
+                    rows[(now + n) % len(rows)].grab_focus()
+            elif key in (Gdk.KEY_Page_Up, Gdk.KEY_Page_Down):
+                area = self.scrollers.get(self.stack.get_visible_child_name())
+                if area:
+                    bar = area.get_vadjustment()        # keeps itself within its limits
+                    bar.set_value(bar.get_value() + bar.get_page_size() * (1 if key == Gdk.KEY_Page_Down else -1))
+            else:
+                return False
+            return True
+
+        def on_motion(self, _c, x, y):
+            """GTK repeats the last position when a page changes; only real moves may select."""
+            self.moved, self.pointer = self.pointer not in (None, (x, y)), (x, y)
+
+        def on_focus(self, *_):
+            row, old = self.get_focus(), self.selected
+            if not isinstance(row, Row) or row is old or row not in self.rows[self.stack.get_visible_child_name()]:
+                return
+            self.selected = row
+            if old:
+                old.remove_css_class("on")
+                old.queue_draw()
+            row.add_css_class("on")
+            row.queue_draw()
+            self.info.set_label(row.info)
+
+        def animate(self, _w, on):
+            if self.timer:
+                GLib.source_remove(self.timer)
+                self.timer = 0
+            if on:
+                self.timer = GLib.timeout_add(100, self.tick)
+
+        def tick(self):
+            if not self.props.suspended:
+                self.scene.time += .1
+                self.scene.queue_draw()
+                if self.selected:
+                    self.selected.queue_draw()
+            return True
+
+        # --- work
+
+        def error(self, title, text, back_to="main", again=None):
+            """again: an extra first row, (title, help, action)."""
+            if self.message:
+                self.message_page.remove(self.message)
+            self.message, body = panel(580, 287 if again else 250, title)
+            body.append(self.scroll("message", wrapped(text[:4000], "text"), margin_top=8, margin_bottom=6))
+            self.rows["message"] = []
+            self.fill("message", body, ([Row(*again)] if again else []) + [Row("Back", "Return to the menu.", "back")])
+            self.message_page.put(self.message, 40, 112)
+            self.back_to = back_to
+            self.show("message")
+
+        def save(self):
+            """Write only what the user changed, so other programs' changes survive."""
+            changed = [o for o in self.options if o.index != o.saved]
+            if not changed:
+                return
+            values, current = {}, {}
+            for o in self.options:
+                current |= o.values()
+            for o in changed:
+                values |= o.values()
+            if current[(EPH, "USE_D3D9")] == 0 and current[(EPH, "MSAA_QUALITY")] > 4:
+                values[(EPH, "MSAA_QUALITY")] = 0    # same rule as online.exe
+            save_settings(values)
+            for o in changed:
+                o.saved = o.index
+
+        def start(self):
+            if self.proc and self.proc.poll() is None:
+                return
+            try:
+                self.save()
+                proc = self.proc = launch("PsoBB.exe")
+            except (LauncherError, OSError) as e:
+                return self.error("Could not start", str(e))
+            began = time.monotonic()
+            self.set_visible(False)
+
+            def poll():         # stay around, hidden, until the game exits
+                if proc.poll() is None:
+                    return True
+                if proc.returncode and time.monotonic() - began < 30:
+                    self.set_visible(True)
+                    self.error("Could not start", f"The game stopped right away (code {proc.returncode}).\nLog: {LOG}")
+                else:
+                    self.close()
+                return False
+            GLib.timeout_add(500, poll)
+
+        # --- installing
+
+        def open_setup(self):
+            back, name = self.rows["setup"][-1], proton_name()
+            back.change(*(("Back", "Return to the system check.") if installed() else ("Exit", "Close the launcher.")))
+            self.engine[0].set_label(name or "GE-Proton")
+            self.engine[1].set_label("Ready on this computer" if name else "Not on this computer yet")
+            self.show("setup")
+
+        def open_install(self):
+            self.folder = self.folder or str(default_folder())
+            self.look()
+            self.show("install")
+
+        def look(self):
+            """Show what can be done with the chosen folder."""
+            kind, text = check_folder(self.folder)
+            self.place.set_label(self.folder)
+            self.place.set_tooltip_text(self.folder)
+            self.verdict.set_label(text)
+            self.verdict.set_tooltip_text(text)
+            start = self.rows["install"][0]
+            start.set_sensitive(kind != "bad")
+            start.change(*(("Use This Game", "Play the game that is already in this folder.") if kind == "found" else
+                           ("Start Install", "Download the game and set it up in this folder.")))
+            return kind
+
+        def choose(self, title, then):
+            """Ask for a folder. Nothing happens if the user cancels."""
+            if self.choosing:
+                return
+            self.choosing = True
+            near = Path(self.folder or default_folder())
+            while not near.is_dir() and near != near.parent:
+                near = near.parent
+            dialog = Gtk.FileDialog(title=title, accept_label="Choose",
+                                    initial_folder=Gio.File.new_for_path(str(near)))
+
+            def chosen(dialog, result):
+                self.choosing = False
+                try:
+                    folder = dialog.select_folder_finish(result).get_path()
+                except GLib.Error as e:
+                    if not (e.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED)
+                            or e.matches(Gtk.DialogError.quark(), Gtk.DialogError.CANCELLED)):
+                        self.error("Could not open the folder list", e.message, "setup")
+                    return
+                if folder:
+                    then(folder)
+                else:
+                    self.error("Folder not usable", "Choose a folder on a drive of this computer.", "setup")
+            dialog.select_folder(self, None, chosen)
+
+        def change_folder(self):
+            def then(folder):
+                self.folder = folder
+                self.open_install()
+            self.choose("Choose where to install the game", then)
+
+        def use_existing(self):
+            def then(folder):
+                kind, text = check_folder(folder)
+                if kind == "found":
+                    return self.adopt(folder, "setup")
+                self.error("Game not found", f"There is no game in {folder}\n\n" + (
+                    text if kind == "bad" else "Choose the folder that the game was installed to."), "setup",
+                    ("Choose Again", "Look in another folder.", "existing"))
+            self.choose("Choose the folder of your game", then)
+
+        def adopt(self, folder, back_to):
+            try:
+                use_folder(folder)
+            except (LauncherError, OSError) as e:
+                return self.error("Could not use this game", str(e), back_to)
+            self.enter()
+
+        def begin(self):
+            if not self.folder:
+                return self.open_install()
+            kind = self.look()              # again: the folder may have changed since
+            if kind == "found":
+                self.adopt(self.folder, "install")
+            elif kind == "new":
+                self.install(self.folder, "install")
+            else:
+                self.show("install")
+
+        def repair(self):
+            if not installed():
+                return self.open_setup()
+            try:
+                self.save()
+            except (LauncherError, OSError) as e:
+                return self.error("Settings not saved", str(e), "system")
+            self.install(str(PREFIX), "system")
+
+        def retry(self):
+            if self.job:
+                self.install(*self.job)
+
+        def install(self, folder, back_to):
+            if self.proc and self.proc.poll() is None:
+                return
+            self.job = folder, back_to
+            title = "Repair" if back_to == "system" else "Install"
+            again = "Try Again", "Continue where it stopped.", "retry"
+            try:
+                work = Install(folder)
+                work.start()
+            except (LauncherError, OSError) as e:
+                return self.error(title + " failed", str(e), back_to, again)
+            self.installing = work
+            self.stopping = self.closing = False
+            self.build_progress(title + " Game")
+            self.ask(False)
+
+            def poll():
+                state, percent, step, detail = work.poll()
+                if state == "working":
+                    percent = min(max(int(percent or 0), 0), 100)
+                    self.done.set_label(f"{percent}%")
+                    self.meter.change("gold", percent / 100, 20)
+                    if not self.stopping:
+                        self.step.set_label(step)
+                        self.detail.set_label(" ".join(detail.split()))
+                    return True
+                self.installing = None
+                if self.stopping and self.closing:
+                    self.close()
+                elif state == "ok":
+                    self.enter()
+                elif state == "cancelled":
+                    self.go(back_to)
+                else:
+                    self.error(title + " failed", detail, back_to, again)
+                return False
+            if poll():
+                GLib.timeout_add(200, poll)
+
+        def ask(self, on):
+            """Show the progress page with Cancel, or with the question whether to stop."""
+            self.asking = on
+            if not on:
+                self.closing = False
+            self.detail.set_visible(not on)
+            self.question.set_visible(on)
+            for row, wanted in zip(self.rows["progress"], (not on, on, on)):
+                row.set_visible(wanted)
+            self.show("progress")
+
+        def cancel(self):
+            """Asks the first time, stops the second time."""
+            if not self.installing or self.stopping:
+                return
+            if not self.asking:
+                return self.ask(True)
+            self.stopping = True
+            self.set_focus(None)
+            for row in self.rows["progress"]:
+                row.set_visible(False)
+            self.question.set_visible(False)
+            self.detail.set_visible(True)
+            self.step.set_label("Stopping")
+            self.detail.set_label("Waiting for the current step to end.")
+            self.info.set_label("Please wait.")
+            self.installing.cancel()
+
+        # --- system check
+
+        def open_system(self):
+            self.checks += 1
+            turn = self.checks
+            self.list_results([(None, "Checking", "")])
+            self.show("system")
+
+            def work():
+                try:
+                    found = check_system()
+                except Exception as e:      # shown to the user instead of a page that never fills
+                    found = [("System check", False, str(e) or type(e).__name__)]
+                GLib.idle_add(lambda: turn == self.checks and self.list_results(
+                    [(ok, name, detail) for name, ok, detail in found]) and False)
+            threading.Thread(target=work, daemon=True).start()
+
+        def list_results(self, found):
+            while child := self.results.get_first_child():
+                self.results.remove(child)
+            for ok, name, detail in found:
+                line = Gtk.Box(height_request=22, tooltip_text=detail or None)
+                mark = Art(15, 15, paint_mark, ok)
+                mark.set_valign(Gtk.Align.CENTER)
+                line.append(mark)
+                line.append(label(name, "help", width_request=130, margin_start=10, margin_end=10,
+                                  max_width_chars=10, ellipsize=Pango.EllipsizeMode.END))
+                line.append(wrapped(" ".join(detail.split()), "small", hexpand=True, margin_start=0, margin_end=0,
+                                    yalign=.5, lines=2 if ok is False else 1,       # room to explain a problem
+                                    ellipsize=Pango.EllipsizeMode.END))
+                self.results.append(line)
+
+        # --- updating
+
+        def progress(self, title, percent, text, info):
+            self.state.set_label(title)
+            self.percent.set_label(f"{percent}%")
+            self.gauge.change("gold", percent / 100, 20)
+            self.file.set_label(text)
+            self.info.set_label(info)
+
+        def update(self):
+            if self.updating or self.proc and self.proc.poll() is None:
+                return
+            try:
+                self.save()
+                proc = start_update()
+            except (LauncherError, OSError) as e:
+                return self.error("Update failed", str(e))
+            self.updating, back = proc, self.rows["update"][0]
+            back.set_sensitive(False)
+            back.set_opacity(0)
+            self.stack.set_visible_child_name("update")
+            self.set_focus(None)
+            wait = "Please wait. The launcher cannot be closed during an update."
+            self.progress("Updating", 0, "Connecting", wait)
+
+            def poll():
+                try:
+                    state, percent, text = read_update(proc)
+                except (LauncherError, OSError, ValueError) as e:
+                    if proc.poll() is None:
+                        return True             # caught the status file half written
+                    state, percent, text = "error", 0, str(e)
+                if state == "working":
+                    self.progress("Updating", percent, text, wait)
+                    return True
+                self.updating = None
+                back.set_sensitive(True)
+                back.set_opacity(1)
+                if state == "ok":
+                    self.progress("Update complete", 100, text, "")
+                    self.selected = None        # so that the help line is filled again
+                    self.show("update")
+                else:
+                    self.error("Update failed", text)
+                return False
+            GLib.timeout_add(200, poll)
+
+    app = Gtk.Application(application_id=app_id)
+
+    def activate(app):
+        win = app.get_active_window()
+        if not win:
+            css = Gtk.CssProvider()
+            css.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_USER)
+            win = Window(app)
+        if win.proc and win.proc.poll() is None:
+            return              # the game is already starting or running
+        win.present()
+    app.connect("activate", activate)
+    return app.run([])
+
+
+def follow(read):
+    """Print progress until it ends; returns the exit code."""
+    shown = None
+    while True:
+        now = state, percent, *text = read()
+        if now != shown:
+            text = "  ".join(t for t in text if t)
+            print(f"{percent:3d}%  {text}" if state == "working" else text, flush=True)
+            shown = now
+        if state != "working":
+            return int(state != "ok")
+        time.sleep(.5)
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        if arg in ("--play", "--official"):
+            return launch("PsoBB.exe" if arg == "--play" else "online.exe").wait()
+        if arg == "--update":
+            proc = start_update()
+            return follow(lambda: read_update(proc))
+        if arg == "--install" and len(sys.argv) == 3:
+            kind, text = check_folder(sys.argv[2])
+            print(text)
+            if kind == "bad":
+                return 1
+            job = Install(sys.argv[2])
+            job.start()
+            try:
+                return follow(job.poll)
+            except KeyboardInterrupt:
+                job.cancel()
+                job.thread.join()
+                return 130
+        if arg == "--check":
+            for name, ok, detail in check_system():
+                print(f"{ {True: 'ok', False: 'NO', None: '--'}[ok]}  {name}: {detail}")
+            return 0
+        if arg == "--menu":
+            print("Installed", add_menu_entry())
+            return 0
+    except (LauncherError, OSError) as e:
+        print(f"ephinea-launcher: {e}", file=sys.stderr)
+        return 1
+    if arg:
+        print(__doc__.strip())
+        return 0 if arg in ("-h", "--help") else 2
+    try:
+        return run_gui()
+    except (ImportError, ValueError) as e:
+        text = f"This launcher needs GTK 4 and its Python bindings (PyGObject and pycairo).\n{e}"
+        print(text, file=sys.stderr)
+        for tool in (["zenity", "--error", "--text=" + text], ["kdialog", "--error", text], ["xmessage", text]):
+            if shutil.which(tool[0]):
+                subprocess.run(tool)
+                break
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
