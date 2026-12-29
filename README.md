@@ -16,11 +16,11 @@ starts the game without the Windows launcher.
 
 It uses GE-Proton11-19 on purpose instead of the newest version.
 
-## Use
-
 | Installing | Display settings |
 |---|---|
 | ![Installing](screenshots/install.png) | ![Display settings](screenshots/display.png) |
+
+## Use
 
 You need a 64-bit Intel or AMD PC, a Vulkan graphics driver, and Python 3.12 or newer
 with GTK 4, PyGObject and pycairo:
