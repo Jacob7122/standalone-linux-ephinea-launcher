@@ -16,7 +16,34 @@ import base64, fcntl, hashlib, json, os, platform, re, shutil, subprocess, sys, 
 import threading, time, http.client, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "1.0"
+VERSION = "1.1"
+ENV = dict(os.environ)              # what programs started from here get: nothing of the AppImage
+BUNDLE = Path(os.environ["APPDIR"]) / "usr" if os.environ.get("APPIMAGE") and os.environ.get("APPDIR") else None
+
+
+def use_bundle():
+    """Point the libraries inside the AppImage at their own files. Only this process sees it."""
+    def first(name, path, default):
+        os.environ[name] = f"{BUNDLE / path}:{os.environ.get(name) or default}"
+    os.environ["GI_TYPELIB_PATH"] = str(BUNDLE / "lib/girepository-1.0")
+    os.environ["GSETTINGS_SCHEMA_DIR"] = str(BUNDLE / "share/glib-2.0/schemas")
+    os.environ["SSL_CERT_FILE"] = str(BUNDLE / "ssl/cacert.pem")
+    first("XDG_DATA_DIRS", "share", "/usr/local/share:/usr/share")
+    if Path("/etc/fonts/fonts.conf").exists():
+        os.environ.setdefault("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")
+    else:
+        os.environ["FONTCONFIG_FILE"] = str(BUNDLE / "etc/fonts/fonts.conf")
+    # The PC's graphics driver may need newer libraries than the ones in here.
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    os.environ.setdefault("GDK_DISABLE", "gl,vulkan")
+    for name in ("GTK_PATH", "GTK_MODULES", "GIO_EXTRA_MODULES", "GDK_PIXBUF_MODULE_FILE", "GTK_IM_MODULE_FILE"):
+        os.environ.pop(name, None)
+
+
+if BUNDLE:
+    use_bundle()
+    for name in ("APPDIR", "APPIMAGE", "ARGV0", "OWD"):
+        ENV.pop(name, None)
 _xdg = lambda name, default: Path(os.environ.get(name) or Path.home() / default)
 DATA = _xdg("XDG_DATA_HOME", ".local/share") / "ephinea-launcher"
 CONFIG = _xdg("XDG_CONFIG_HOME", ".config") / "ephinea-launcher/config.json"
@@ -239,11 +266,14 @@ def proton_name():
 
 
 def find_umu():
+    """The command that runs umu."""
     own = DATA / "umu/umu-run"
-    found = shutil.which("umu-run") or (own.is_file() and str(own))
-    if not found:
-        raise LauncherError("umu-run is missing. Choose System Check, then Repair, to download it.")
-    return found
+    found = shutil.which("umu-run", path=ENV.get("PATH"))
+    if found:
+        return [found]
+    if own.is_file():
+        return [sys.executable, str(own)] if BUNDLE else [str(own)]     # no Python needed on the PC
+    raise LauncherError("umu-run is missing. Choose System Check, then Repair, to download it.")
 
 
 def take_lock():
@@ -280,11 +310,11 @@ def run_umu(args, output, lock=None):
     umu, proton = find_umu(), find_proton()
     check_downgrade(proton)
     require_idle()
-    env = os.environ | {"WINEPREFIX": str(PREFIX), "PROTONPATH": str(proton), "GAMEID": "umu-default"}
+    env = ENV | {"WINEPREFIX": str(PREFIX), "PROTONPATH": str(proton), "GAMEID": "umu-default"}
     env.setdefault("WINEDLLOVERRIDES", "dinput8=n,b")   # addon plugin
     output.parent.mkdir(parents=True, exist_ok=True)
     with open(output, "wb") as log:
-        return subprocess.Popen([umu, *map(str, args)], cwd=GAME if GAME.is_dir() else PREFIX, env=env,
+        return subprocess.Popen([*umu, *map(str, args)], cwd=GAME if GAME.is_dir() else PREFIX, env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                 start_new_session=True, pass_fds=[lock.fileno()])
 
@@ -874,7 +904,7 @@ def save_icon():
 
 
 def add_menu_entry():
-    program, here = Path.home() / ".local/bin/ephinea-launcher", Path(__file__).resolve()
+    program, here = Path.home() / ".local/bin/ephinea-launcher", Path(os.environ.get("APPIMAGE") if BUNDLE else __file__).resolve()
     if here != program.resolve():
         program.parent.mkdir(parents=True, exist_ok=True)
         tmp = program.with_name(".ephinea-launcher.new")
@@ -926,7 +956,7 @@ def check_system():
     else:
         out.append(("Last start", None, "Start the game once to confirm that it uses GE-Proton"))
     try:
-        out.append(("umu", True, find_umu()))
+        out.append(("umu", True, find_umu()[-1]))
     except LauncherError as e:
         out.append(("umu", False, str(e)))
     icds = [f for d in ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d",
@@ -1942,11 +1972,11 @@ def run_gui():
                 GLib.source_remove(self.timer)
                 self.timer = 0
             if on:
-                self.timer = GLib.timeout_add(100, self.tick)
+                self.timer = GLib.timeout_add(FRAME, self.tick)
 
         def tick(self):
             if not self.props.suspended:
-                self.scene.time += .1
+                self.scene.time += FRAME / 1000
                 self.scene.queue_draw()
                 if self.selected:
                     self.selected.queue_draw()
@@ -2265,6 +2295,9 @@ def run_gui():
         win.present()
     app.connect("activate", activate)
     return app.run([])
+
+
+FRAME = 150 if BUNDLE else 100      # ms; the AppImage draws without the graphics card
 
 
 def follow(read):

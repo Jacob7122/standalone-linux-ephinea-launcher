@@ -22,8 +22,21 @@ It uses GE-Proton11-19 on purpose instead of the newest version.
 
 ## Use
 
-You need a 64-bit Intel or AMD PC, a Vulkan graphics driver, and Python 3.12 or newer
-with GTK 4, PyGObject and pycairo:
+Download `Ephinea_Launcher-x86_64.AppImage` from the
+[latest release](https://github.com/Jacob7122/standalone-linux-ephinea-launcher/releases/latest),
+make it executable and double-click it, or:
+
+```sh
+chmod +x Ephinea_Launcher-x86_64.AppImage
+./Ephinea_Launcher-x86_64.AppImage
+```
+
+It needs a 64-bit Intel or AMD PC with a Vulkan graphics driver. Python and GTK 4 are inside.
+After installing the game it adds itself to the applications menu.
+
+<details><summary>Run it from the source instead</summary>
+
+`./ephinea-launcher` needs Python 3.12 or newer with GTK 4, PyGObject and pycairo:
 
 | Distribution | Command |
 |---|---|
@@ -31,14 +44,10 @@ with GTK 4, PyGObject and pycairo:
 | Fedora | `sudo dnf install python3-gobject python3-cairo gtk4` |
 | Ubuntu, Debian | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0` |
 
-Then download `ephinea-launcher` and run it:
+`appimage/build.sh` builds the AppImage.
+</details>
 
-```sh
-chmod +x ephinea-launcher
-./ephinea-launcher
-```
-
-If you already have the game, choose **Use Existing Game**. `./ephinea-launcher --help`
+If you already have the game, choose **Use Existing Game**. Adding `--help`
 lists the commands that work without the window.
 
 You need an [Ephinea account](https://ephinea.pioneer2.net/register) to play.

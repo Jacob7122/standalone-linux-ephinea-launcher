@@ -4,3 +4,5 @@ icon.png
 design-A.py
 ui.py
 previews/
+appimage/build/
+*.AppImage
