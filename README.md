@@ -51,3 +51,7 @@ You need an [Ephinea account](https://ephinea.pioneer2.net/register) to play.
   It is already inside `ephinea-launcher`; `helper/build.sh` rebuilds it.
 
 Not affiliated with or endorsed by Ephinea or Sega. No game files are included.
+
+## License
+
+[MIT](LICENSE), for this launcher only. The game and its artwork belong to their owners.
