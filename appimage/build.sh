@@ -28,15 +28,15 @@ find mamba/pkgs -type d -path '*/info/licenses' | while read -r l; do       # of
     cp -r "$l/." "AppDir/usr/share/licenses/$p/"
 done
 install -m755 ../../ephinea-launcher AppDir/usr/bin/ephinea-launcher
-AppDir/usr/bin/python3 ../icon.py AppDir/net.pioneer2.EphineaLauncher.png
-ln -sf net.pioneer2.EphineaLauncher.png AppDir/.DirIcon
-cat > AppDir/net.pioneer2.EphineaLauncher.desktop <<D
+AppDir/usr/bin/python3 ../icon.py AppDir/io.github.jacob7122.EphineaLauncher.png
+ln -sf io.github.jacob7122.EphineaLauncher.png AppDir/.DirIcon
+cat > AppDir/io.github.jacob7122.EphineaLauncher.desktop <<D
 [Desktop Entry]
 Type=Application
-Name=Ephinea Launcher
-Comment=Phantasy Star Online Blue Burst
+Name=Ephinea PSOBB (unofficial launcher)
+Comment=Unofficial fan-made launcher for Phantasy Star Online Blue Burst
 Exec=ephinea-launcher
-Icon=net.pioneer2.EphineaLauncher
+Icon=io.github.jacob7122.EphineaLauncher
 Categories=Game;
 D
 cat > AppDir/AppRun <<'D'

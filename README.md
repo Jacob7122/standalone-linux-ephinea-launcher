@@ -1,5 +1,7 @@
 # Standalone Linux Ephinea Launcher
 
+**Unofficial fan project. Not made, endorsed or supported by Ephinea or Sega. Phantasy Star Online is a trademark of Sega.**
+
 An unofficial, native Linux launcher for Phantasy Star Online Blue Burst on the
 [Ephinea](https://ephinea.pioneer2.net) private server. It installs, updates and
 starts the game without the Windows launcher.
@@ -59,7 +61,7 @@ You need an [Ephinea account](https://ephinea.pioneer2.net/register) to play.
 - `helper/patch.c` is the small Windows program that runs Ephinea's updater without a window.
   It is already inside `ephinea-launcher`; `helper/build.sh` rebuilds it.
 
-Not affiliated with or endorsed by Ephinea or Sega. No game files are included.
+No game files are included.
 
 ## License
 

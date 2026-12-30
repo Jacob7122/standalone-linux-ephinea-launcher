@@ -16,7 +16,7 @@ import base64, fcntl, hashlib, json, os, platform, re, shutil, subprocess, sys, 
 import threading, time, http.client, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "1.1"
+VERSION = "1.2"
 ENV = dict(os.environ)              # what programs started from here get: nothing of the AppImage
 BUNDLE = Path(os.environ["APPDIR"]) / "usr" if os.environ.get("APPIMAGE") and os.environ.get("APPDIR") else None
 
@@ -887,7 +887,8 @@ class Install:
 
 # --- applications menu and system check
 
-APP_ID = "net.pioneer2.EphineaLauncher"
+APP_ID = "io.github.jacob7122.EphineaLauncher"
+OLD_APP_ID = "net.pioneer2.EphineaLauncher"     # up to v1.1
 
 
 def save_icon():
@@ -921,8 +922,8 @@ def add_menu_entry():
     run = run.replace("\\", "\\\\").replace("%", "%%")
     entry.write_text(f"""[Desktop Entry]
 Type=Application
-Name=Ephinea PSOBB
-Comment=Phantasy Star Online Blue Burst
+Name=Ephinea PSOBB (unofficial launcher)
+Comment=Unofficial fan-made launcher for Phantasy Star Online Blue Burst
 Exec={run}
 Icon={APP_ID}
 Categories=Game;
@@ -934,9 +935,10 @@ Name=Start game now
 Exec={run} --play
 
 [Desktop Action official]
-Name=Official launcher
+Name=Open Ephinea's Windows launcher
 Exec={run} --official
 """)
+    entry.with_name(f"{OLD_APP_ID}.desktop").unlink(missing_ok=True)    # or the menu would show the launcher twice
     return program
 
 
@@ -1418,7 +1420,7 @@ def paint_title(cr, w, h):
     cr.select_font_face("Bitstream Vera Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
     cr.set_font_size(9.5)
     x = 9
-    for ch in "PHANTASY STAR ONLINE  BLUE BURST":
+    for ch in "UNOFFICIAL LINUX LAUNCHER FOR PSO BLUE BURST":
         cr.move_to(x, 57)
         cr.text_path(ch)
         x += cr.text_extents(ch).x_advance + .7
@@ -1436,7 +1438,7 @@ def run_gui():
     gi.require_version("Gdk", "4.0")
     gi.require_version("Graphene", "1.0")
     from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
-    app_id = "net.pioneer2.EphineaLauncher"
+    app_id = APP_ID
     GLib.set_prgname(app_id)        # taskbar icon and grouping on X11
 
     def to_texture(surface):
@@ -1643,7 +1645,7 @@ def run_gui():
 
     class Window(Gtk.ApplicationWindow):
         def __init__(self, app):
-            super().__init__(application=app, title="Ephinea PSOBB", resizable=False)
+            super().__init__(application=app, title="Ephinea PSOBB (unofficial launcher)", resizable=False)
             self.add_css_class("launcher")      # keeps the styles off the folder dialog
             self.options, self.rows, self.scrollers, self.back_to = [], {}, {}, "main"
             self.proc = self.updating = self.selected = self.pointer = None
